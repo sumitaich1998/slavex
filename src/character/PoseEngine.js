@@ -1,25 +1,162 @@
 // =============================================================================
 // PoseEngine.js  —  applies Actions to the Character and interpolates over time.
 // =============================================================================
-// Contract:
+// Contract (PUBLIC API — unchanged):
 //   new PoseEngine(character, locations)
 //     .apply(action)        // accepts a raw or normalized Action
 //     .update(dt)           // call every frame (dt in seconds)
 //     .getStateSummary()    // compact state for the brain
 //
-// Phase 0 implements this minimally but correctly: per-joint linear euler
-// interpolation, simple root tween, simple constant-speed locomotion, and basic
-// keyframed sequences. The pose-engine agent will deepen this (slerp, proper
-// walk cycle, IK, etc.) without changing the public surface.
+// The `character` is model-agnostic. The engine ONLY talks to it through the
+// canonical interface:
+//   - character.object3D                      (THREE.Object3D root; pos + rotation.y)
+//   - character.setCanonicalRotation(name,[x,y,z]deg)  (write a joint, XYZ degrees)
+//   - character.hasJoint(name)                (does this body have that joint?)
+//   - character.update(dt)                    (driven by main.js, NOT here)
+// It never reads character.joints — different bodies may not expose it.
+//
+// Phase 1 deepens the engine WITHOUT changing the surface above:
+//   - quaternion-slerp pose interpolation (gimbal-safe), with partial-pose merge
+//   - a procedural walk cycle overlaid on top of the base pose during locomotion
+//   - basic lookAt head/neck aiming (clamped additive bias)
+//   - subtle idle life (breathing / weight shift) when fully settled
+// All overlays are composed on top of the interpolated BASE pose each frame; the
+// base pose itself is never mutated by an overlay, so overlays cannot accumulate.
 // =============================================================================
 
+import * as THREE from 'three';
 import { REST_POSE } from './rig.js';
 import { normalizeAction, DEFAULT_DURATION_MS } from '../protocol.js';
+import {
+  NavGrid,
+  resolveCollision,
+  roomAt,
+  colliders as APT_COLLIDERS,
+  walkableBounds as APT_BOUNDS,
+  BODY_RADIUS,
+} from '../scene/nav.js';
 
 const D2R = Math.PI / 180;
-const WALK_SPEED = 1.5; // meters / second
-const ARRIVE_EPS = 0.05; // meters
+const R2D = 180 / Math.PI;
 
+// --- locomotion tuning -------------------------------------------------------
+const WALK_SPEED = 1.4; // meters / second
+const ARRIVE_EPS = 0.05; // meters
+const STRIDE_LENGTH = 1.4; // meters per full gait cycle (2*PI of phase) — ties
+//                            foot phase to ground distance so feet don't skate.
+const TURN_RATE = 8; // higher = snappier turn-to-travel-direction
+const ARRIVE_TURN_MS = 350; // settle-turn to a location's faceDeg after arriving
+const FORWARD_STEP = 2.5; // meters for a bare "walk" with no named/explicit dest
+
+// --- collision / pathfinding -------------------------------------------------
+const BODY_R = BODY_RADIUS; // body modelled as a circle of this radius in XZ
+const NAV_CELL = 0.1; // A* grid resolution (meters)
+// How far (along the seat's facing) to stand before sitting / after standing, so
+// the body walks up to furniture and settles ONTO it rather than clipping through.
+const APPROACH_DIST = 0.55;
+// Auto stand-up transition time when a move is requested while sitting / lying.
+const STANDUP_MS = 500;
+// root.y at or below this reads as "seated" (smallest real sit drop is ~-0.22).
+const SIT_Y_THRESH = -0.12;
+// Walk watchdog: give up (stop gracefully) after this fraction beyond the
+// straight-line ETA, plus a base, so a wedged path never spins forever.
+const WALK_TIME_SLACK = 2.5;
+const WALK_TIME_BASE_MS = 3000;
+const WALK_TIME_MAX_MS = 30000;
+
+// Keep the body on the walkable floor (never march off into / through the walls).
+// Derived per-instance from the bounding box of the known locations (so it tracks
+// whatever apartment we're dropped into) plus this margin; falls back to a sane
+// box when no locations are supplied.
+const BOUNDS_MARGIN = 0.7; // meters of slack beyond the furthest known location
+const DEFAULT_BOUNDS = { minX: -5.5, maxX: 5.5, minZ: -4.0, maxZ: 4.0 };
+
+// Articles / verbs to strip when fuzzy-matching a spoken destination to a key.
+const TARGET_STOPWORDS =
+  /\b(?:the|a|an|to|toward|towards|into|onto|over|at|in|on|my|our|your|please|go|goto|walk|head|move|come|step|get)\b/g;
+
+// --- walk-cycle amplitudes (radians) -----------------------------------------
+const A_HIP = 25 * D2R; // thigh fore/aft swing
+const A_KNEE = 42 * D2R; // peak knee flexion during swing
+const A_ARM = 20 * D2R; // upper-arm counter-swing
+const A_CHESTYAW = 5 * D2R; // shoulders rotate with the stride...
+const A_HIPYAW = 4 * D2R; // ...pelvis counter-rotates
+const A_HIPROLL = 3 * D2R; // slight pelvic list
+const WALK_BOB = 0.035; // meters of vertical bob (2x per stride)
+
+// --- lookAt tuning -----------------------------------------------------------
+const HEAD_HEIGHT = 1.6; // approx world height of the head above root.y
+const LOOK_YAW_MAX = 70; // deg, total head+neck yaw budget
+const LOOK_PITCH_MAX = 45; // deg
+
+// --- idle "life" tuning (very small) -----------------------------------------
+const BREATHE_W = (2 * Math.PI) / 4.0; // ~4s breathing period
+const SWAY_W = (2 * Math.PI) / 7.0; // ~7s weight-shift period
+const IDLE_SPINE = 0.5 * D2R;
+const IDLE_CHEST = 0.8 * D2R;
+const IDLE_HEAD = 0.6 * D2R;
+const IDLE_HIP = 0.5 * D2R;
+
+// --- blend times (seconds to go 0->1) ----------------------------------------
+const WALK_BLEND_TIME = 0.25;
+const IDLE_BLEND_TIME = 0.6;
+const LOOK_BLEND_TIME = 0.3;
+
+// --- state summary -----------------------------------------------------------
+const POSE_REPORT_DEG = 20; // joints further than this from rest are "posed"
+const POSE_REPORT_MAX = 8; // cap the reported list to stay compact
+
+// --- furniture settle (sit-on / lie-on) --------------------------------------
+// STAND_HIP_Y mirrors rig.js Hips offset.y: the world height of the pelvis when
+// root.y === 0 (feet on the floor). We move root.y so the pelvis lands ON a seat
+// (sit) or the whole body lies ON a mattress (lie) — the engine owns this so the
+// body never floats at standing height with bent legs (the "sits in the air" bug).
+const STAND_HIP_Y = 0.95;
+const SIT_HIP_ABOVE_SEAT = 0.07; // pelvis rests slightly above the seat surface
+const LIE_RISE = 0.12; // body lies this far above the mattress top (resting on its back)
+const LIE_PITCH_DEG = -90; // root pitch (about X) that lays the upright body flat, face-up
+const POSTURE_LIE_DEG = 30; // |pitch| beyond this reads as "lying"
+const SETTLE_MS = 600; // smooth drop / lie-down + pose after ARRIVING at furniture
+
+// Canonical settle poses the engine applies on arrival (guarantees a correct
+// posture regardless of what the brain emitted alongside the moveTo).
+const SIT_POSE = {
+  LeftUpLeg: [90, 0, 0], LeftLeg: [90, 0, 0],
+  RightUpLeg: [90, 0, 0], RightLeg: [90, 0, 0],
+};
+const LIE_POSE = {
+  LeftUpLeg: [0, 0, 180], RightUpLeg: [0, 0, 180],
+  LeftLeg: [0, 0, 0], RightLeg: [0, 0, 0],
+  LeftFoot: [90, 0, 0], RightFoot: [90, 0, 0],
+  LeftUpperArm: [0, 0, 70], RightUpperArm: [0, 0, -70],
+  LeftForearm: [0, 0, 0], RightForearm: [0, 0, 0],
+  Spine: [0, 0, 0], Chest: [0, 0, 0], Neck: [0, 0, 0], Head: [0, 0, 0],
+};
+
+// -----------------------------------------------------------------------------
+// scratch math objects (reused every frame to avoid per-frame allocation)
+// -----------------------------------------------------------------------------
+const _e1 = new THREE.Euler();
+const _qa = new THREE.Quaternion();
+const _qb = new THREE.Quaternion();
+const _qd = new THREE.Quaternion();
+const _qt = new THREE.Quaternion();
+const _qI = new THREE.Quaternion(); // identity (never mutated)
+const _AX = new THREE.Vector3(1, 0, 0);
+const _AY = new THREE.Vector3(0, 1, 0);
+const _AZ = new THREE.Vector3(0, 0, 1);
+
+// Body-frame world orientation of the shoulders (Chest is world-aligned at rest,
+// shoulders rest at Rz(+/-90)). Used to express an arm swing about the BODY's
+// left-right axis even though the arm's local frame is rotated.
+const _qPArmL = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, 90 * D2R, 'XYZ'));
+const _qPArmLInv = _qPArmL.clone().invert();
+const _qPArmR = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, -90 * D2R, 'XYZ'));
+const _qPArmRInv = _qPArmR.clone().invert();
+
+// -----------------------------------------------------------------------------
+// small helpers
+// -----------------------------------------------------------------------------
 const clonePose = (p) => {
   const out = {};
   for (const k of Object.keys(p)) out[k] = p[k].slice();
@@ -27,13 +164,100 @@ const clonePose = (p) => {
 };
 
 const smoothstep = (t) => t * t * (3 - 2 * t);
-
 const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 /** Interpolate degrees by the shortest path and return a value in (-180,180]. */
 function lerpAngleDeg(a, b, t) {
-  let d = ((b - a + 540) % 360) - 180;
+  const d = ((b - a + 540) % 360) - 180;
   return a + d * t;
+}
+
+/** Shortest signed difference a->b in degrees, wrapped to (-180,180]. */
+function wrap180(deg) {
+  return ((deg + 540) % 360) - 180;
+}
+
+/** Move `cur` toward `target` by at most `step` (no overshoot). */
+function approach(cur, target, step) {
+  if (cur < target) return Math.min(target, cur + step);
+  if (cur > target) return Math.max(target, cur - step);
+  return cur;
+}
+
+/** Walkable bounds = bounding box of the known location coords + a margin. */
+function computeBounds(locations) {
+  const keys = Object.keys(locations || {});
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const k of keys) {
+    const l = locations[k];
+    if (!l) continue;
+    if (typeof l.x === 'number') {
+      minX = Math.min(minX, l.x);
+      maxX = Math.max(maxX, l.x);
+    }
+    if (typeof l.z === 'number') {
+      minZ = Math.min(minZ, l.z);
+      maxZ = Math.max(maxZ, l.z);
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minZ)) return { ...DEFAULT_BOUNDS };
+  return {
+    minX: minX - BOUNDS_MARGIN,
+    maxX: maxX + BOUNDS_MARGIN,
+    minZ: minZ - BOUNDS_MARGIN,
+    maxZ: maxZ + BOUNDS_MARGIN,
+  };
+}
+
+/**
+ * True if a pose reads as "seated" (a thigh flexed forward toward horizontal).
+ * Used to harden furniture targeting: when the brain names a generic spot near a
+ * seat (e.g. "couch") AND emits a seated pose, we redirect onto the sibling sit
+ * anchor so the body lands ON the seat instead of floating at standing height.
+ */
+function poseLooksSeated(pose) {
+  if (!pose) return false;
+  for (const name of ['LeftUpLeg', 'RightUpLeg']) {
+    const a = pose[name];
+    if (Array.isArray(a) && Math.abs(a[0]) >= 45 && Math.abs(a[0]) <= 135) return true;
+  }
+  return false;
+}
+
+/** Normalize a place string for fuzzy matching: split camelCase, drop articles. */
+function normalizeTarget(s) {
+  return String(s || '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2') // livingRoom -> "living Room"
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]+/g, ' ') // punctuation -> space
+    .replace(TARGET_STOPWORDS, ' ') // drop "the", "to", "walk", ...
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function eulerDegToQuat(arr, outQ) {
+  _e1.set(arr[0] * D2R, arr[1] * D2R, arr[2] * D2R, 'XYZ');
+  return outQ.setFromEuler(_e1);
+}
+
+function quatToEulerDeg(q, out3) {
+  _e1.setFromQuaternion(q, 'XYZ');
+  out3[0] = _e1.x * R2D;
+  out3[1] = _e1.y * R2D;
+  out3[2] = _e1.z * R2D;
+  return out3;
+}
+
+/** SLERP two euler(deg) triples by t, writing the result (deg) into `out`. */
+function slerpEulerInto(a, b, t, out) {
+  eulerDegToQuat(a, _qa);
+  eulerDegToQuat(b, _qb);
+  _qa.slerp(_qb, t); // THREE picks the shortest arc — gimbal-safe
+  quatToEulerDeg(_qa, out);
 }
 
 export class PoseEngine {
@@ -41,15 +265,45 @@ export class PoseEngine {
     this.character = character;
     this.locations = locations || {};
 
+    // --- collision + navigation model -------------------------------------
+    // Solid obstacles (walls with doorway gaps + furniture footprints) come from
+    // the apartment's nav model. The body is a circle (BODY_R) in XZ; an A* grid
+    // routes it between rooms THROUGH the doorways and a per-step resolver keeps
+    // it from ever entering a collider. If no collider data is available we fall
+    // back to a simple bounds clamp derived from the known locations.
+    this._colliders = Array.isArray(APT_COLLIDERS) ? APT_COLLIDERS : [];
+    this._walls = this._colliders.filter((c) => c.type === 'wall');
+    this._furniture = this._colliders.filter((c) => c.type !== 'wall');
+    // True while the body is walking OUT of a piece of furniture it was resting on
+    // (e.g. just stood up from a chair): until it clears that footprint we only
+    // hard-resolve against WALLS, so it slides out smoothly instead of popping.
+    this._exitingFurniture = false;
+    this._nav =
+      this._colliders.length && APT_BOUNDS
+        ? new NavGrid(this._colliders, APT_BOUNDS, { cellSize: NAV_CELL, radius: BODY_R })
+        : null;
+    // Hard floor limits (shrunk by the body radius) used as a final clamp.
+    this._bounds = APT_BOUNDS
+      ? {
+          minX: APT_BOUNDS.minX + BODY_R,
+          maxX: APT_BOUNDS.maxX - BODY_R,
+          minZ: APT_BOUNDS.minZ + BODY_R,
+          maxZ: APT_BOUNDS.maxZ - BODY_R,
+        }
+      : computeBounds(this.locations);
+
     this.currentPose = clonePose(REST_POSE);
     this.targetPose = clonePose(REST_POSE);
     this._startPose = clonePose(REST_POSE);
+    this._outPose = clonePose(REST_POSE); // base + overlays, written to the rig
 
     this._poseDuration = 0; // ms
     this._poseElapsed = 0; // ms
 
-    // Root transform (world placement of the whole character).
-    this.root = { x: 0, y: 0, z: 0, faceDeg: 0 };
+    // Root transform (world placement of the whole character). `pitchDeg` is a
+    // rotation about X used ONLY to lay the body flat for lying down; it stays 0
+    // for standing/sitting/walking.
+    this.root = { x: 0, y: 0, z: 0, faceDeg: 0, pitchDeg: 0 };
     this._startRoot = { ...this.root };
     this._targetRoot = { ...this.root };
     this._rootDuration = 0;
@@ -57,14 +311,35 @@ export class PoseEngine {
 
     // Locomotion.
     this._walking = false;
-    this._walkTarget = null; // { x, z, faceDeg? }
+    this._walkTarget = null; // { x, z, faceDeg? } — final destination + facing
+    this._walkPath = null; // [{x,z}, ...] planned route (avoids colliders)
+    this._walkIndex = 0; // index of the next waypoint to head for
+    this._walkElapsed = 0; // ms spent on the current walk (watchdog)
+    this._walkMaxMs = 0; // ms budget for the current walk (watchdog)
+    // A move requested while seated/lying stands the body up first, then runs
+    // this deferred move (the posture state-machine: sit/lie -> stand -> walk).
+    this._pendingMove = null; // { moveTo, settle, arrival } | null
+    // Root/pose to apply ON ARRIVAL of a walk (e.g. drop onto a seat, lie on a
+    // bed). Lets `moveTo` + a settle coexist: walk there first, then settle.
+    this._arrival = null; // { root?, pose?, duration } | null
+    this._walkPhase = 0; // radians, advanced by distance traveled
+    this._walkBlend = 0; // 0..1 ease the cycle in/out
+
+    // lookAt.
+    this._lookAt = null; // [x,y,z] world point
+    this._lookBlend = 0; // 0..1
+
+    // Idle life.
+    this._idleBlend = 0; // 0..1
+    this._idleClock = 0; // seconds
 
     // Sequence playback.
     this._seq = null;
 
     this._lastSay = '';
 
-    this._writePose(); // push initial rest pose to the rig
+    // Push the initial rest pose to the rig.
+    this._composeAndWrite();
     this._writeRoot();
   }
 
@@ -73,67 +348,375 @@ export class PoseEngine {
   // ---------------------------------------------------------------------------
   /** @param {object} rawAction */
   apply(rawAction) {
-    const action = normalizeAction(rawAction);
-    if (typeof action.say === 'string') this._lastSay = action.say;
+    try {
+      const action = normalizeAction(rawAction);
+      if (typeof action.say === 'string') this._lastSay = action.say;
 
-    const duration = action.durationMs || DEFAULT_DURATION_MS;
+      const duration = action.durationMs || DEFAULT_DURATION_MS;
 
-    // A sequence takes over pose control while it plays.
-    if (action.sequence) {
-      this._startSequence(action.sequence, duration);
-    } else if (action.pose) {
-      this._seq = null;
-      this._startPose = clonePose(this.currentPose);
-      for (const name of Object.keys(action.pose)) {
-        this.targetPose[name] = action.pose[name].slice();
+      // If we're walking to a sit/lie anchor, the seated/lying pose + body height
+      // must be applied ON ARRIVAL, not in place — applying them in place is what
+      // made the character pose seated at standing height ("sit in the air").
+      const settle = action.moveTo ? this._furnitureSettle(action.moveTo, action.pose) : null;
+
+      // A sequence takes over pose control while it plays.
+      if (action.sequence) {
+        this._startSequence(action.sequence, duration);
+      } else if (action.pose && !settle) {
+        this._seq = null;
+        this._startPose = clonePose(this.currentPose);
+        // Partial-pose merge: only retarget the named joints; everything else
+        // keeps its current target and simply holds.
+        for (const name of Object.keys(action.pose)) {
+          this.targetPose[name] = action.pose[name].slice();
+        }
+        this._poseDuration = duration;
+        this._poseElapsed = 0;
+      } else if (settle) {
+        // Pose is deferred to arrival (see _arrival below); stop any sequence.
+        this._seq = null;
       }
-      this._poseDuration = duration;
-      this._poseElapsed = 0;
+
+      // moveTo + root + pose now COEXIST. With a moveTo we walk first and stash an
+      // arrival transform/pose; a bare root (no moveTo) still tweens in place.
+      this._arrival = null;
+      this._pendingMove = null; // a fresh command cancels any deferred move
+      if (action.moveTo) {
+        // Build the ON-ARRIVAL transform/pose (settle onto furniture, or carry an
+        // explicit root through to the destination) up front.
+        const ar = { duration: SETTLE_MS };
+        if (settle) {
+          ar.root = { ...settle.root };
+          // Engine settle pose wins for correctness; let the brain add extras.
+          ar.pose = { ...settle.pose, ...(action.pose || {}) };
+        }
+        if (action.root) {
+          // An explicit root rides along to arrival (e.g. x/z/faceDeg). But the
+          // ENGINE owns furniture height + tilt, so when settling we re-assert the
+          // seat/bed y + pitch — an emitted root.y can never float the body.
+          ar.root = { ...(ar.root || {}), ...action.root };
+          if (settle) {
+            ar.root.y = settle.root.y;
+            ar.root.pitchDeg = settle.root.pitchDeg;
+          }
+        }
+        if (ar.root && typeof ar.root.pitchDeg !== 'number') ar.root.pitchDeg = 0;
+        const arrival = ar.root || ar.pose ? ar : null;
+
+        // POSTURE STATE-MACHINE: never translate while seated or lying. If a move
+        // is requested in those postures, stand up FIRST (root.y->0, pitch->0,
+        // legs->rest over a short transition), and defer the walk until upright.
+        const seated = (this.root.y || 0) <= SIT_Y_THRESH;
+        const lying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
+        if (seated || lying) {
+          this._pendingMove = { moveTo: action.moveTo, settle: settle || null, arrival };
+          this._beginStandUp(STANDUP_MS);
+        } else {
+          this._arrival = arrival; // set BEFORE beginMove (already-there reads it)
+          this._beginMove(action.moveTo, settle || null);
+        }
+      } else if (action.root) {
+        this._walking = false;
+        this._walkTarget = null;
+        this._startRoot = { ...this.root };
+        const target = { ...this.root, ...action.root };
+        // Pitch only ever leaves 0 when lying. An explicit root that doesn't ask
+        // for a pitch returns the body upright — so "get up" un-lies the body.
+        if (typeof action.root.pitchDeg !== 'number') target.pitchDeg = 0;
+        this._targetRoot = target;
+        this._rootDuration = duration;
+        this._rootElapsed = 0;
+      }
+
+      // lookAt: store the world-space target; aiming is applied as an additive
+      // bias in update(). An empty/!lookAt action leaves the previous one as-is.
+      if (action.lookAt) this._lookAt = action.lookAt.slice();
+
+      return action;
+    } catch {
+      // apply() must never throw.
+      return { durationMs: DEFAULT_DURATION_MS };
     }
-
-    if (action.moveTo) {
-      this._beginMove(action.moveTo);
-    } else if (action.root) {
-      this._walking = false;
-      this._startRoot = { ...this.root };
-      this._targetRoot = { ...this.root, ...action.root };
-      this._rootDuration = duration;
-      this._rootElapsed = 0;
-    }
-
-    // lookAt is accepted by the contract; a basic implementation lands in Phase 1
-    // (it must cooperate with pose-driven head rotation). Stored for now.
-    if (action.lookAt) this._lookAt = action.lookAt.slice();
-
-    return action;
   }
 
-  _beginMove(moveTo) {
-    let dest = null;
-    if (moveTo.target && this.locations[moveTo.target]) {
-      dest = { ...this.locations[moveTo.target] };
-    } else if (typeof moveTo.x === 'number' || typeof moveTo.z === 'number') {
-      dest = { x: moveTo.x ?? this.root.x, z: moveTo.z ?? this.root.z };
-    }
-    if (!dest) return;
-    if (typeof moveTo.faceDeg === 'number') dest.faceDeg = moveTo.faceDeg;
+  /**
+   * If `moveTo.target` resolves to a furniture interaction anchor, return the
+   * transform + pose to apply ON ARRIVAL so the body sits on / lies on it.
+   * @param {object} moveTo  the action's moveTo
+   * @param {object} [pose]  the action's pose (used to detect a seated intent)
+   * @returns {{root:{y:number,faceDeg:number,pitchDeg:number}, pose:object}|null}
+   */
+  _furnitureSettle(moveTo, pose) {
+    if (!moveTo || !moveTo.target) return null;
+    let loc = this._resolveTarget(moveTo.target);
+    if (!loc) return null;
 
-    this._walkTarget = {
-      x: dest.x ?? this.root.x,
-      z: dest.z ?? this.root.z,
-      faceDeg: dest.faceDeg,
-    };
+    // Fuzzy-seat hardening: the brain may name a generic spot beside a seat
+    // ("couch") rather than the seat anchor ("couchSeat"). When it ALSO emits a
+    // seated pose, redirect onto the sibling sit anchor so the body lands ON the
+    // seat instead of floating ("sits in the air"). Lying is intentionally left
+    // to the explicit bed anchor — a lie pose isn't reliably distinguishable
+    // from an ordinary pose, and "sit on the bed" must not become "lie down".
+    if (loc.kind !== 'sit' && loc.kind !== 'lie' && poseLooksSeated(pose)) {
+      const seat = this._sitAnchorFor(moveTo.target);
+      if (seat) loc = seat;
+    }
+
+    const face = typeof loc.faceDeg === 'number' ? loc.faceDeg : this.root.faceDeg;
+
+    if (loc.kind === 'sit' && typeof loc.seatHeight === 'number') {
+      // Drop the pelvis onto the seat top (slightly above it), legs flexed 90/90.
+      // x/z ride along so a redirected/fuzzy target still walks ONTO the seat.
+      return {
+        root: { x: loc.x, z: loc.z, y: loc.seatHeight - STAND_HIP_Y + SIT_HIP_ABOVE_SEAT, faceDeg: face, pitchDeg: 0 },
+        pose: SIT_POSE,
+      };
+    }
+    if (loc.kind === 'lie' && typeof loc.lieHeight === 'number') {
+      // Lay the whole body flat (pitch -90) resting on top of the mattress.
+      return {
+        root: { x: loc.x, z: loc.z, y: loc.lieHeight + LIE_RISE, faceDeg: face, pitchDeg: LIE_PITCH_DEG },
+        pose: LIE_POSE,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Find a SIT anchor whose (fuzzy) name relates to `targetStr` — e.g.
+   * "couch" -> "couchSeat", "the dining table" -> "diningChair". Returns the
+   * longest-name match (most specific) or null. Only considers real sit anchors.
+   */
+  _sitAnchorFor(targetStr) {
+    const want = normalizeTarget(targetStr);
+    if (!want) return null;
+    let best = null;
+    for (const key of Object.keys(this.locations)) {
+      const loc = this.locations[key];
+      if (!loc || loc.kind !== 'sit' || typeof loc.seatHeight !== 'number') continue;
+      const norm = normalizeTarget(key);
+      if (!norm) continue;
+      if (norm === want || norm.includes(want) || want.includes(norm)) {
+        if (!best || norm.length > best.norm.length) best = { loc, norm };
+      }
+    }
+    return best ? best.loc : null;
+  }
+
+  /**
+   * Plan and start a walk toward `moveTo` (or a furniture `settle`). Computes a
+   * collision-free PATH (routing through doorways) and walks it segment by
+   * segment. Stand-up is handled by the caller (posture state-machine) so this is
+   * only ever entered upright.
+   * @param {object} moveTo  raw moveTo { target?, x?, z?, faceDeg? }
+   * @param {object|null} settle  furniture settle { root, pose } | null
+   */
+  _beginMove(moveTo, settle) {
+    // Belt-and-braces: never start a walk laid flat or dropped low.
+    this.root.pitchDeg = 0;
+    if (this.root.y < 0) this.root.y = 0;
+
+    // Resolve where to walk TO + the facing to settle on.
+    let goalX;
+    let goalZ;
+    let faceDeg;
+    if (settle && settle.root) {
+      // Walk to a clear point just OFF the seat (along its facing); the arrival
+      // tween then settles the body ONTO it. Stopping adjacent keeps the approach
+      // collision-free, while the deliberate sit/lie is allowed onto the furniture.
+      const seat = settle.root;
+      faceDeg = typeof seat.faceDeg === 'number' ? seat.faceDeg : this.root.faceDeg;
+      const fr = faceDeg * D2R; // 0deg=+Z, 90deg=+X
+      goalX = seat.x + Math.sin(fr) * APPROACH_DIST;
+      goalZ = seat.z + Math.cos(fr) * APPROACH_DIST;
+    } else {
+      const dest = this._resolveMoveDest(moveTo);
+      goalX = dest.x;
+      goalZ = dest.z;
+      faceDeg = dest.faceDeg;
+      if (moveTo && typeof moveTo.faceDeg === 'number') faceDeg = moveTo.faceDeg; // per-request facing wins
+    }
+
+    const path = this._planPathTo(goalX, goalZ);
+    const last = path[path.length - 1];
+
+    // If we begin a walk standing inside a furniture footprint (e.g. just rose
+    // from a chair/bed), let the first steps carry us out before hard-resolving
+    // furniture again (walls stay hard the whole time).
+    this._exitingFurniture = !this._clearOfFurniture(this.root.x, this.root.z);
+
+    this._walkPath = path;
+    // Skip a leading waypoint that is essentially where we already stand.
+    this._walkIndex =
+      path.length > 1 && Math.hypot(path[0].x - this.root.x, path[0].z - this.root.z) < 1e-4 ? 1 : 0;
+    this._walkTarget = { x: last.x, z: last.z, faceDeg };
+    this._walkElapsed = 0;
+
+    // Watchdog budget proportional to the planned path length.
+    let len = 0;
+    for (let i = 1; i < path.length; i++) {
+      len += Math.hypot(path[i].x - path[i - 1].x, path[i].z - path[i - 1].z);
+    }
+    this._walkMaxMs = Math.min(
+      WALK_TIME_MAX_MS,
+      (len / WALK_SPEED) * 1000 * WALK_TIME_SLACK + WALK_TIME_BASE_MS
+    );
+
+    // Already at / next to the destination: skip the walk, go straight to the
+    // arrival behaviour (turn-to-face / settle). _arrival is set by the caller
+    // BEFORE this runs, so a "sit where I stand" still settles correctly.
+    const distToGoal = Math.hypot(last.x - this.root.x, last.z - this.root.z);
+    if (len < ARRIVE_EPS && distToGoal < ARRIVE_EPS) {
+      this._walking = false;
+      this._walkPath = null;
+      this._arrive(faceDeg);
+      return;
+    }
     this._walking = true;
   }
 
+  /** Resolve a moveTo to a world destination {x,z,faceDeg?} (named/coords/forward). */
+  _resolveMoveDest(moveTo) {
+    const mv = moveTo || {};
+    // 1) Named destination — fuzzy-resolved against the location keys, so
+    //    "the kitchen" / "Kitchen" / "kitchen counter" all reach `kitchen`.
+    if (mv.target) {
+      const loc = this._resolveTarget(mv.target);
+      if (loc) return { x: loc.x, z: loc.z, faceDeg: loc.faceDeg };
+    }
+    // 2) Explicit coordinates (also how a bare "walk forward" arrives).
+    if (typeof mv.x === 'number' || typeof mv.z === 'number') {
+      return { x: mv.x ?? this.root.x, z: mv.z ?? this.root.z, faceDeg: mv.faceDeg };
+    }
+    // 3) Last resort: a short step forward in the CURRENT heading, so a "walk"
+    //    with an unknown place and no coordinates still actually MOVES.
+    const f = this.root.faceDeg * D2R; // 0deg=+Z, 90deg=+X
+    return {
+      x: this.root.x + Math.sin(f) * FORWARD_STEP,
+      z: this.root.z + Math.cos(f) * FORWARD_STEP,
+      faceDeg: mv.faceDeg,
+    };
+  }
+
+  /**
+   * Compute a collision-free route from the current position to (gx,gz). Uses the
+   * nav grid's A* (which routes through doorways and snaps an in-furniture goal to
+   * the nearest clear adjacent cell). Falls back to a clamped straight segment if
+   * there is no nav model. Always returns at least [start, goal].
+   */
+  _planPathTo(gx, gz) {
+    if (this._nav) {
+      const res = this._nav.findPath(this.root.x, this.root.z, gx, gz);
+      if (res && res.points && res.points.length >= 1) {
+        return res.points.length >= 2 ? res.points : [{ x: this.root.x, z: this.root.z }, res.points[0]];
+      }
+    }
+    const c = this._clampToBounds(gx, gz);
+    return [{ x: this.root.x, z: this.root.z }, { x: c.x, z: c.z }];
+  }
+
+  /**
+   * Posture transition: rise from sitting/lying to standing IN PLACE. Resets
+   * root.y->0 and pitch->0 and brings the body back to REST — without translating
+   * (we never slide around while seated/lying). The deferred walk then begins once
+   * upright, and its first steps smoothly carry the body out of the furniture it
+   * was resting on (see the "exiting furniture" handling in _updateRoot).
+   */
+  _beginStandUp(durationMs) {
+    this._seq = null;
+    this._walking = false;
+    this._walkPath = null;
+    this._walkIndex = 0;
+
+    this._startRoot = { ...this.root };
+    this._targetRoot = { ...this.root, y: 0, pitchDeg: 0 }; // x/z unchanged: no slide
+    this._rootDuration = Math.max(1, durationMs);
+    this._rootElapsed = 0;
+
+    // Un-sit / un-lie the limbs: tween the whole body back to REST as we rise.
+    this._startPose = clonePose(this.currentPose);
+    this.targetPose = clonePose(REST_POSE);
+    this._poseDuration = Math.max(1, durationMs);
+    this._poseElapsed = 0;
+  }
+
+  /** True if a body-sized circle at (x,z) penetrates any FURNITURE footprint. */
+  _clearOfFurniture(x, z) {
+    const f = this._furniture;
+    for (let i = 0; i < f.length; i++) {
+      const c = f[i];
+      const cx = clamp(x, c.minX, c.maxX);
+      const cz = clamp(z, c.minZ, c.maxZ);
+      const dx = x - cx;
+      const dz = z - cz;
+      if (dx * dx + dz * dz < BODY_R * BODY_R) return false;
+    }
+    return true;
+  }
+
+  /** Begin the deferred move once a stand-up transition has completed. */
+  _maybeStartPending() {
+    if (!this._pendingMove) return;
+    const pm = this._pendingMove;
+    this._pendingMove = null;
+    this._arrival = pm.arrival || null; // set BEFORE beginMove (already-there reads it)
+    this._beginMove(pm.moveTo, pm.settle);
+  }
+
+  /**
+   * Resolve a (possibly messy) destination string to a location {x,z,faceDeg}.
+   * Tries: exact normalized key, then substring containment (longest wins),
+   * then word-overlap. Returns null only when nothing plausibly matches.
+   */
+  _resolveTarget(targetStr) {
+    const keys = Object.keys(this.locations);
+    if (!keys.length) return null;
+    const want = normalizeTarget(targetStr);
+    if (!want) return null;
+
+    const normKeys = keys.map((key) => ({ key, norm: normalizeTarget(key) }));
+
+    // 1) exact normalized match.
+    for (const nk of normKeys) if (nk.norm && nk.norm === want) return this.locations[nk.key];
+
+    // 2) containment either direction; prefer the longest matching key name.
+    let best = null;
+    for (const nk of normKeys) {
+      if (!nk.norm) continue;
+      if (want.includes(nk.norm) || nk.norm.includes(want)) {
+        if (!best || nk.norm.length > best.norm.length) best = nk;
+      }
+    }
+    if (best) return this.locations[best.key];
+
+    // 3) word overlap: the key sharing the most words with `want` wins.
+    const wantToks = new Set(want.split(' ').filter(Boolean));
+    let bestScore = 0;
+    let bestKey = null;
+    for (const nk of normKeys) {
+      let score = 0;
+      for (const tok of nk.norm.split(' ')) if (tok && wantToks.has(tok)) score++;
+      if (score > bestScore) {
+        bestScore = score;
+        bestKey = nk.key;
+      }
+    }
+    return bestScore > 0 ? this.locations[bestKey] : null;
+  }
+
+  /** Keep a destination inside the walkable bounds. */
+  _clampToBounds(x, z) {
+    const b = this._bounds;
+    return { x: clamp(x, b.minX, b.maxX), z: clamp(z, b.minZ, b.maxZ) };
+  }
+
   _startSequence(sequence, duration) {
-    // Build a flat list of keyframe targets with per-segment durations.
     const frames = sequence.frames.slice().sort((a, b) => a.t - b.t);
     this._seq = {
       frames,
       duration,
       loop: sequence.loop,
-      index: -1, // -1 means "transition from current into frame 0"
+      index: -1,
       loopsDone: 0,
     };
     this._enterSeqSegment(0, true);
@@ -158,6 +741,7 @@ export class PoseEngine {
 
     if (frame.root) {
       this._walking = false;
+      this._walkTarget = null;
       this._startRoot = { ...this.root };
       this._targetRoot = { ...this.root, ...frame.root };
       this._rootDuration = segMs;
@@ -170,36 +754,53 @@ export class PoseEngine {
   // ---------------------------------------------------------------------------
   /** @param {number} dt seconds */
   update(dt) {
-    const dtMs = dt * 1000;
+    try {
+      if (!(dt > 0)) dt = 0; // guard NaN / negative dt
+      const dtMs = dt * 1000;
 
-    this._updatePose(dtMs);
-    this._updateSequence(dtMs);
-    this._updateRoot(dt, dtMs);
+      this._updatePose(dtMs);
+      this._updateSequence(dtMs);
+      this._updateRoot(dt, dtMs);
+      this._updateBlends(dt);
 
-    this._writePose();
-    this._writeRoot();
+      this._composeAndWrite();
+      this._writeRoot();
+    } catch {
+      // update() must never throw.
+    }
   }
 
+  // Base pose interpolation: SLERP each joint from its start to its target by an
+  // eased, ABSOLUTE t (recomputed from fixed endpoints each frame, so there is
+  // no drift). Iterates every target joint to preserve partial-pose merging.
   _updatePose(dtMs) {
     if (this._poseElapsed >= this._poseDuration) return;
     this._poseElapsed = Math.min(this._poseDuration, this._poseElapsed + dtMs);
     const t = this._poseDuration > 0 ? this._poseElapsed / this._poseDuration : 1;
     const e = smoothstep(t);
-    for (const name of Object.keys(this.targetPose)) {
-      const a = this._startPose[name] || this.targetPose[name];
-      const b = this.targetPose[name];
-      const cur = this.currentPose[name] || a.slice();
-      cur[0] = lerpAngleDeg(a[0], b[0], e);
-      cur[1] = lerpAngleDeg(a[1], b[1], e);
-      cur[2] = lerpAngleDeg(a[2], b[2], e);
-      this.currentPose[name] = cur;
+
+    const cur = this.currentPose;
+    const st = this._startPose;
+    const tg = this.targetPose;
+    for (const name in tg) {
+      const a = st[name] || tg[name];
+      const b = tg[name];
+      let outArr = cur[name];
+      if (!outArr) outArr = cur[name] = [0, 0, 0];
+      if (e >= 1) {
+        outArr[0] = b[0];
+        outArr[1] = b[1];
+        outArr[2] = b[2];
+        continue;
+      }
+      slerpEulerInto(a, b, e, outArr);
     }
   }
 
   _updateSequence(_dtMs) {
     const seq = this._seq;
     if (!seq) return;
-    if (this._poseElapsed < this._poseDuration) return; // current segment still tweening
+    if (this._poseElapsed < this._poseDuration) return; // current segment tweening
 
     const nextIndex = seq.index + 1;
     if (nextIndex < seq.frames.length) {
@@ -207,7 +808,6 @@ export class PoseEngine {
       return;
     }
 
-    // Reached the end of the frame list.
     const loopForever = seq.loop === true;
     const loopN = typeof seq.loop === 'number' ? seq.loop : 0;
     seq.loopsDone += 1;
@@ -219,30 +819,79 @@ export class PoseEngine {
   }
 
   _updateRoot(dt, dtMs) {
-    if (this._walking && this._walkTarget) {
-      const tx = this._walkTarget.x;
-      const tz = this._walkTarget.z;
-      const dx = tx - this.root.x;
-      const dz = tz - this.root.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist <= ARRIVE_EPS) {
-        this.root.x = tx;
-        this.root.z = tz;
-        if (typeof this._walkTarget.faceDeg === 'number') this.root.faceDeg = this._walkTarget.faceDeg;
-        this._walking = false;
-        this._walkTarget = null;
+    // ---- locomotion: follow the planned path, sliding off any collider --------
+    if (this._walking && this._walkPath) {
+      this._walkElapsed += dtMs;
+
+      const prevX = this.root.x;
+      const prevZ = this.root.z;
+      let x = prevX;
+      let z = prevZ;
+
+      // Spend this frame's travel budget across as many waypoints as it reaches.
+      let remaining = WALK_SPEED * dt;
+      while (remaining > 1e-6 && this._walkIndex < this._walkPath.length) {
+        const wp = this._walkPath[this._walkIndex];
+        const dx = wp.x - x;
+        const dz = wp.z - z;
+        const d = Math.hypot(dx, dz);
+        if (d <= remaining) {
+          x = wp.x;
+          z = wp.z;
+          remaining -= d;
+          this._walkIndex += 1;
+        } else {
+          x += (dx / d) * remaining;
+          z += (dz / d) * remaining;
+          remaining = 0;
+        }
+      }
+
+      // Safety net even with a planned path: never let the circle enter a collider
+      // (slide along it), and keep it on the walkable floor. Walls are ALWAYS hard;
+      // furniture is hard too except briefly while exiting a piece we rose from.
+      let res;
+      if (this._exitingFurniture) {
+        res = resolveCollision(x, z, this._walls, BODY_R);
+        if (this._clearOfFurniture(res.x, res.z)) this._exitingFurniture = false;
       } else {
-        const step = Math.min(dist, WALK_SPEED * dt);
-        this.root.x += (dx / dist) * step;
-        this.root.z += (dz / dist) * step;
-        // Face the direction of travel (0deg = +Z, 90deg = +X).
-        const travelDeg = Math.atan2(dx, dz) / D2R;
-        this.root.faceDeg = lerpAngleDeg(this.root.faceDeg, travelDeg, Math.min(1, dt * 8));
+        res = resolveCollision(x, z, this._colliders, BODY_R);
+      }
+      x = clamp(res.x, this._bounds.minX, this._bounds.maxX);
+      z = clamp(res.z, this._bounds.minZ, this._bounds.maxZ);
+      this.root.x = x;
+      this.root.z = z;
+
+      // Advance the gait phase by the ACTUAL ground distance so feet don't skate.
+      const moved = Math.hypot(x - prevX, z - prevZ);
+      this._walkPhase = (this._walkPhase + (moved / STRIDE_LENGTH) * (2 * Math.PI)) % (2 * Math.PI);
+
+      // Face the direction actually traveled (0deg = +Z, 90deg = +X).
+      if (moved > 1e-5) {
+        const travelDeg = Math.atan2(x - prevX, z - prevZ) * R2D;
+        this.root.faceDeg = lerpAngleDeg(this.root.faceDeg, travelDeg, Math.min(1, dt * TURN_RATE));
+      }
+
+      const last = this._walkPath[this._walkPath.length - 1];
+      const distToLast = Math.hypot(last.x - x, last.z - z);
+      const done = this._walkIndex >= this._walkPath.length && distToLast <= ARRIVE_EPS;
+      const stuck = this._walkElapsed >= this._walkMaxMs;
+      if (done) {
+        this._arrive(this._walkTarget ? this._walkTarget.faceDeg : undefined);
+      } else if (stuck) {
+        // Wedged (or budget exceeded): stop where we are. Skip any settle so the
+        // body never ends up "sitting" mid-floor; just face the desired heading.
+        this._arrival = null;
+        this._arrive(this._walkTarget ? this._walkTarget.faceDeg : undefined);
       }
       return;
     }
 
-    if (this._rootElapsed >= this._rootDuration) return;
+    // ---- root tween (root command, sequence frames[].root, arrival settle) ----
+    if (this._rootElapsed >= this._rootDuration) {
+      this._maybeStartPending();
+      return;
+    }
     this._rootElapsed = Math.min(this._rootDuration, this._rootElapsed + dtMs);
     const t = this._rootDuration > 0 ? this._rootElapsed / this._rootDuration : 1;
     const e = smoothstep(t);
@@ -250,42 +899,283 @@ export class PoseEngine {
     this.root.y = lerp(this._startRoot.y, this._targetRoot.y, e);
     this.root.z = lerp(this._startRoot.z, this._targetRoot.z, e);
     this.root.faceDeg = lerpAngleDeg(this._startRoot.faceDeg, this._targetRoot.faceDeg, e);
+    this.root.pitchDeg = lerpAngleDeg(this._startRoot.pitchDeg || 0, this._targetRoot.pitchDeg || 0, e);
+    // When a stand-up transition finishes, kick off the deferred walk.
+    if (this._rootElapsed >= this._rootDuration) this._maybeStartPending();
+  }
+
+  /**
+   * Reaching the end of a walk: settle onto furniture (smooth drop to a seat / lie
+   * on a mattress, with the matching pose) OR turn to the destination facing. The
+   * settle/turn are root tweens with NO collision (a deliberate sit/lie is allowed
+   * to move onto the furniture). `tf` is the desired arrival facing.
+   */
+  _arrive(tf) {
+    this._walking = false;
+    this._walkPath = null;
+    this._walkIndex = 0;
+    this._walkTarget = null;
+
+    const arr = this._arrival;
+    this._arrival = null;
+
+    if (arr && (arr.root || arr.pose)) {
+      if (arr.pose) {
+        this._seq = null;
+        this._startPose = clonePose(this.currentPose);
+        for (const name of Object.keys(arr.pose)) this.targetPose[name] = arr.pose[name].slice();
+        this._poseDuration = Math.max(1, arr.duration || ARRIVE_TURN_MS);
+        this._poseElapsed = 0;
+      }
+      const r = arr.root || {};
+      const target = { ...this.root };
+      if (typeof r.x === 'number') target.x = r.x;
+      if (typeof r.y === 'number') target.y = r.y;
+      if (typeof r.z === 'number') target.z = r.z;
+      target.faceDeg =
+        typeof r.faceDeg === 'number' ? r.faceDeg : typeof tf === 'number' ? tf : this.root.faceDeg;
+      target.pitchDeg = typeof r.pitchDeg === 'number' ? r.pitchDeg : 0;
+      this._startRoot = { ...this.root };
+      this._targetRoot = target;
+      this._rootDuration = Math.max(1, arr.duration || ARRIVE_TURN_MS);
+      this._rootElapsed = 0;
+    } else if (typeof tf === 'number') {
+      this._startRoot = { ...this.root };
+      this._targetRoot = { ...this.root, faceDeg: tf, pitchDeg: 0 };
+      this._rootDuration = ARRIVE_TURN_MS;
+      this._rootElapsed = 0;
+    }
+  }
+
+  // Ramp the overlay blend weights toward their targets and advance idle clock.
+  _updateBlends(dt) {
+    this._walkBlend = approach(this._walkBlend, this._walking ? 1 : 0, dt / WALK_BLEND_TIME);
+
+    const settled =
+      !this._walking &&
+      !this._seq &&
+      this._poseElapsed >= this._poseDuration &&
+      this._rootElapsed >= this._rootDuration;
+    this._idleBlend = approach(this._idleBlend, settled ? 1 : 0, dt / IDLE_BLEND_TIME);
+    this._idleClock += dt;
+
+    this._lookBlend = approach(this._lookBlend, this._lookAt ? 1 : 0, dt / LOOK_BLEND_TIME);
   }
 
   // ---------------------------------------------------------------------------
-  // writers
+  // overlay primitives — compose a rotation on top of a joint's BASE euler.
   // ---------------------------------------------------------------------------
-  _writePose() {
-    const joints = this.character.joints;
-    for (const name of Object.keys(this.currentPose)) {
-      const node = joints[name];
-      if (!node) continue;
-      const [x, y, z] = this.currentPose[name];
-      node.rotation.set(x * D2R, y * D2R, z * D2R, 'XYZ');
+  /**
+   * Apply a rotation of `rad` about `axis` expressed in the BODY frame, given the
+   * joint's parent body-frame world orientation. Converts the world-space delta
+   * into the joint's local frame (conjugation) so it lands correctly regardless
+   * of how the joint's own local axes are oriented.
+   */
+  _world(name, parentQ, parentInv, axis, rad) {
+    const arr = this._outPose[name];
+    if (!arr || !rad) return;
+    eulerDegToQuat(arr, _qb); // local base
+    _qd.setFromAxisAngle(axis, rad); // body-frame delta
+    _qt.copy(parentInv).multiply(_qd).multiply(parentQ).multiply(_qb);
+    quatToEulerDeg(_qt, arr);
+  }
+
+  /** Apply a hinge rotation about the joint's own LOCAL axis (e.g. a knee). */
+  _hinge(name, axis, rad) {
+    const arr = this._outPose[name];
+    if (!arr || !rad) return;
+    eulerDegToQuat(arr, _qb);
+    _qd.setFromAxisAngle(axis, rad);
+    _qb.multiply(_qd); // base * localDelta
+    quatToEulerDeg(_qb, arr);
+  }
+
+  /** Head/neck aim: yaw about body +Y, pitch about body +X (up = negative X). */
+  _aim(name, yawRad, pitchRad) {
+    const arr = this._outPose[name];
+    if (!arr) return;
+    eulerDegToQuat(arr, _qb);
+    _qd.setFromAxisAngle(_AY, yawRad);
+    _qt.setFromAxisAngle(_AX, -pitchRad);
+    _qd.multiply(_qt).multiply(_qb); // (yaw * pitch) * base
+    quatToEulerDeg(_qd, arr);
+  }
+
+  // ---------------------------------------------------------------------------
+  // compose base pose + overlays, then write to the (model-agnostic) character
+  // ---------------------------------------------------------------------------
+  _composeAndWrite() {
+    const out = this._outPose;
+    const base = this.currentPose;
+    for (const name in base) {
+      const s = base[name];
+      let d = out[name];
+      if (!d) d = out[name] = [0, 0, 0];
+      d[0] = s[0];
+      d[1] = s[1];
+      d[2] = s[2];
+    }
+
+    if (this._walkBlend > 0.001) this._applyWalk();
+    if (this._lookAt && this._lookBlend > 0.001) this._applyLookAt();
+    if (this._idleBlend > 0.001) this._applyIdle();
+
+    this._writeJoints();
+  }
+
+  // Procedural walk cycle, overlaid on top of whatever the base pose is doing.
+  _applyWalk() {
+    const w = this._walkBlend;
+    const phi = this._walkPhase;
+    const s = Math.sin(phi);
+    const c = Math.cos(phi);
+
+    // Thigh fore/aft swing (left/right in anti-phase). Forward swing of a bone
+    // that hangs down is a NEGATIVE rotation about the body +X axis.
+    const thighL = A_HIP * s;
+    const thighR = -A_HIP * s;
+    this._world('LeftUpLeg', _qI, _qI, _AX, -thighL * w);
+    this._world('RightUpLeg', _qI, _qI, _AX, -thighR * w);
+
+    // Knee flexes during swing (peaks as the leg passes under the body moving
+    // forward); always >= 0 so the knee never hyperextends.
+    const kneeL = A_KNEE * (0.5 + 0.5 * c);
+    const kneeR = A_KNEE * (0.5 - 0.5 * c);
+    this._hinge('LeftLeg', _AX, kneeL * w);
+    this._hinge('RightLeg', _AX, kneeR * w);
+
+    // Arms counter-swing (contralateral to the legs).
+    const armL = -A_ARM * s; // opposite the left leg
+    const armR = A_ARM * s;
+    this._world('LeftUpperArm', _qPArmL, _qPArmLInv, _AX, -armL * w);
+    this._world('RightUpperArm', _qPArmR, _qPArmRInv, _AX, -armR * w);
+
+    // Torso/pelvis: shoulders rotate with the stride, pelvis counter-rotates and
+    // lists slightly side to side.
+    this._world('Chest', _qI, _qI, _AY, A_CHESTYAW * s * w);
+    this._world('Hips', _qI, _qI, _AY, -A_HIPYAW * s * w);
+    this._world('Hips', _qI, _qI, _AZ, A_HIPROLL * s * w);
+  }
+
+  // Aim the head/neck toward a world point as a clamped additive bias.
+  _applyLookAt() {
+    const la = this._lookAt;
+    const hx = this.root.x;
+    const hz = this.root.z;
+    const hy = this.root.y + HEAD_HEIGHT;
+    const dx = la[0] - hx;
+    const dy = la[1] - hy;
+    const dz = la[2] - hz;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz < 1e-4 && Math.abs(dy) < 1e-4) return;
+
+    let yaw = wrap180(Math.atan2(dx, dz) * R2D - this.root.faceDeg);
+    let pitch = Math.atan2(dy, Math.max(1e-4, horiz)) * R2D;
+    yaw = clamp(yaw, -LOOK_YAW_MAX, LOOK_YAW_MAX);
+    pitch = clamp(pitch, -LOOK_PITCH_MAX, LOOK_PITCH_MAX);
+
+    // Split the aim across neck + head, eased by the look blend. Because this is
+    // a (clamped) additive bias on top of the base pose, it cooperates with —
+    // rather than overrides — any pose-driven head rotation.
+    const w = this._lookBlend;
+    const yk = yaw * 0.5 * w * D2R;
+    const pk = pitch * 0.5 * w * D2R;
+    this._aim('Neck', yk, pk);
+    this._aim('Head', yk, pk);
+  }
+
+  // Subtle "alive" motion when fully settled: breathing + slow weight shift.
+  _applyIdle() {
+    const w = this._idleBlend;
+    const t = this._idleClock;
+    const br = Math.sin(t * BREATHE_W);
+    const sw = Math.sin(t * SWAY_W);
+    this._world('Spine', _qI, _qI, _AX, IDLE_SPINE * br * w);
+    this._world('Chest', _qI, _qI, _AX, IDLE_CHEST * br * w);
+    this._world('Head', _qI, _qI, _AY, IDLE_HEAD * sw * w);
+    this._world('Hips', _qI, _qI, _AZ, IDLE_HIP * sw * w);
+  }
+
+  _writeJoints() {
+    const c = this.character;
+    if (!c || typeof c.setCanonicalRotation !== 'function') return;
+    const hasJoint = typeof c.hasJoint === 'function' ? c.hasJoint.bind(c) : null;
+    const out = this._outPose;
+    for (const name in out) {
+      if (hasJoint && !hasJoint(name)) continue;
+      c.setCanonicalRotation(name, out[name]);
     }
   }
 
   _writeRoot() {
-    const o = this.character.object3D;
-    o.position.set(this.root.x, this.root.y, this.root.z);
-    o.rotation.y = this.root.faceDeg * D2R;
+    const o = this.character && this.character.object3D;
+    if (!o) return;
+    let bob = 0;
+    if (this._walkBlend > 0.001) {
+      // Body rises twice per stride; tiny so it never reads as "sitting".
+      bob = WALK_BOB * (0.5 - 0.5 * Math.cos(this._walkPhase * 2)) * this._walkBlend;
+    }
+    o.position.set(this.root.x, this.root.y + bob, this.root.z);
+    // Pitch (about X) lays the body flat for lying; 0 for standing/sitting/walking.
+    o.rotation.set((this.root.pitchDeg || 0) * D2R, this.root.faceDeg * D2R, 0, 'XYZ');
   }
 
   // ---------------------------------------------------------------------------
-  // state summary (sent to the brain each command)
+  // state summary (sent to the brain each command) — keep it COMPACT
   // ---------------------------------------------------------------------------
   getStateSummary() {
     const r2 = (n) => Math.round(n * 100) / 100;
     let posture = 'standing';
     if (this._walking) posture = 'walking';
-    else if (this.root.y <= -0.2) posture = 'sitting';
+    else if (Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG) posture = 'lying';
+    else if (this.root.y <= -0.15) posture = 'sitting';
 
-    return {
+    // Compact furniture affordances so the brain knows what it can sit/lie on.
+    const seats = [];
+    const beds = [];
+    for (const name of Object.keys(this.locations)) {
+      const l = this.locations[name];
+      if (!l) continue;
+      if (l.kind === 'sit') seats.push(name);
+      else if (l.kind === 'lie') beds.push(name);
+    }
+
+    const summary = {
       position: { x: r2(this.root.x), z: r2(this.root.z) },
       faceDeg: Math.round(this.root.faceDeg),
       posture,
       lastSay: this._lastSay || undefined,
       locations: Object.keys(this.locations),
     };
+    // Which room the body is currently standing in (a compact spatial hint).
+    try {
+      const rm = roomAt(this.root.x, this.root.z);
+      if (rm) summary.room = rm;
+    } catch {
+      /* roomAt is best-effort; never break the summary */
+    }
+    if (seats.length) summary.seats = seats;
+    if (beds.length) summary.beds = beds;
+
+    // A short hint of which joints are currently far from rest helps the brain
+    // reason about relative commands ("lower it a bit"). Names only; capped.
+    const posed = [];
+    for (const name in this.currentPose) {
+      const rest = REST_POSE[name];
+      if (!rest) continue;
+      const cur = this.currentPose[name];
+      let m = 0;
+      for (let i = 0; i < 3; i++) {
+        const d = Math.abs(wrap180(cur[i] - rest[i]));
+        if (d > m) m = d;
+      }
+      if (m >= POSE_REPORT_DEG) posed.push([name, m]);
+    }
+    if (posed.length) {
+      posed.sort((a, b) => b[1] - a[1]);
+      summary.posedJoints = posed.slice(0, POSE_REPORT_MAX).map((p) => p[0]);
+    }
+
+    return summary;
   }
 }

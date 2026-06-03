@@ -1,14 +1,31 @@
 // =============================================================================
-// SceneManager.js  —  renderer, camera, controls, lights, render loop, resize.
+// SceneManager.js  —  renderer, camera, controls, lighting, IBL, post-FX, loop.
 // =============================================================================
-// Intentionally minimal. Phase 1 (graphics agent) will upgrade lighting and add
-// post-processing. The public surface is the contract:
+// Phase 1 (graphics agent). Best-looking-real-time setup:
+//   - ACESFilmic tone mapping + sRGB output + PCFSoft shadows, pixelRatio<=2
+//   - warm directional "sun" through the windows with a fitted, low-acne shadow
+//   - hemisphere + ambient fill, RoomEnvironment IBL for PBR reflections/ambient
+//   - EffectComposer: RenderPass -> GTAO (AO) -> subtle UnrealBloom -> OutputPass
+//   - OrbitControls framing the character in the living room (chest-height target)
+//
+// PUBLIC SURFACE (locked contract — keep names/signatures):
 //   new SceneManager(canvas) -> { scene, camera, renderer, controls,
 //                                 add(obj), start(updateFn), dispose() }
+//
+// Note on accent lights: the apartment's lamp fixtures (floor lamp, pendants,
+// nightstand + vanity lamps, under-cabinet) own their small point lights inside
+// Apartment.js, co-located with their emissive meshes — only that file knows
+// where the fixtures sit. SceneManager owns the global rig (sun, fill, IBL).
 // =============================================================================
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 
 export class SceneManager {
   /** @param {HTMLCanvasElement} canvas */
@@ -16,35 +33,43 @@ export class SceneManager {
     this.canvas = canvas;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x1a1d27);
+    this.scene.background = new THREE.Color(0xcfe0f0); // bright daylight beyond windows
 
     const { clientWidth: w, clientHeight: h } = this._size();
 
-    this.camera = new THREE.PerspectiveCamera(50, w / h, 0.1, 100);
-    // Positioned to view a person standing near the origin (~eye level, in front).
-    this.camera.position.set(2.6, 1.7, 3.6);
+    // --- camera --------------------------------------------------------------
+    this.camera = new THREE.PerspectiveCamera(46, w / h, 0.1, 100);
+    // Pleasant 3/4 view from inside the front-right, framing the character in the
+    // living room. Kept INSIDE the shell so the near walls stay behind the camera.
+    this.camera.position.set(2.9, 1.62, 3.35);
 
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    // --- renderer ------------------------------------------------------------
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h, false);
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMappingExposure = 0.85;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
+    // --- controls ------------------------------------------------------------
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.08;
-    this.controls.target.set(0, 1.0, 0); // aim at torso height
-    this.controls.maxPolarAngle = Math.PI * 0.495; // don't go under the floor
-    this.controls.minDistance = 1.2;
-    this.controls.maxDistance = 20;
+    this.controls.dampingFactor = 0.075;
+    this.controls.target.set(0.0, 1.0, 0.0); // ~chest height of the character
+    this.controls.minPolarAngle = 0.2;
+    this.controls.maxPolarAngle = Math.PI * 0.495; // never dip under the floor
+    this.controls.minDistance = 1.8;
+    this.controls.maxDistance = 7.0;
     this.controls.update();
 
+    // --- lighting + IBL + post-fx -------------------------------------------
+    this._addEnvironment();
     this._addLights();
+    this._setupComposer();
 
-    this._clock = new THREE.Clock();
+    this._timer = new THREE.Timer();
     this._updateFn = null;
     this._raf = 0;
     this._onResize = () => this._resize();
@@ -58,23 +83,86 @@ export class SceneManager {
     return { clientWidth: w, clientHeight: h };
   }
 
-  _addLights() {
-    const ambient = new THREE.AmbientLight(0xffffff, 0.55);
-    this.scene.add(ambient);
+  // --- image-based lighting (realistic ambient + reflections) ----------------
+  _addEnvironment() {
+    this._pmrem = new THREE.PMREMGenerator(this.renderer);
+    this._pmrem.compileEquirectangularShader();
+    const envScene = new RoomEnvironment();
+    this._envRT = this._pmrem.fromScene(envScene, 0.04);
+    this.scene.environment = this._envRT.texture;
+    this.scene.environmentIntensity = 0.45; // keep IBL as a soft fill, sun leads
+    // RoomEnvironment scenes dispose cleanly via their own geometry/materials GC.
+  }
 
-    const dir = new THREE.DirectionalLight(0xffffff, 2.2);
-    dir.position.set(4, 8, 5);
-    dir.castShadow = true;
-    dir.shadow.mapSize.set(2048, 2048);
-    dir.shadow.camera.near = 0.5;
-    dir.shadow.camera.far = 30;
-    dir.shadow.camera.left = -6;
-    dir.shadow.camera.right = 6;
-    dir.shadow.camera.top = 6;
-    dir.shadow.camera.bottom = -6;
-    dir.shadow.bias = -0.0005;
-    this.scene.add(dir);
-    this.directionalLight = dir;
+  // --- lights ----------------------------------------------------------------
+  _addLights() {
+    // Warm directional "sun" raking in through the right-hand windows.
+    const sun = new THREE.DirectionalLight(0xffe9c8, 2.1);
+    sun.position.set(10.5, 8.5, 1.5);
+    sun.target.position.set(-0.5, 0.6, 0.6);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    const sc = sun.shadow.camera;
+    sc.near = 0.5;
+    sc.far = 42;
+    sc.left = -9;
+    sc.right = 9;
+    sc.top = 8;
+    sc.bottom = -8;
+    sun.shadow.bias = -0.00018;
+    sun.shadow.normalBias = 0.025;
+    sun.shadow.radius = 3; // softer PCF penumbra
+    this.scene.add(sun);
+    this.scene.add(sun.target);
+    this.directionalLight = sun;
+
+    // Sky/ground hemisphere fill so shadowed sides aren't muddy.
+    const hemi = new THREE.HemisphereLight(0xdcebff, 0x4a4036, 0.45);
+    hemi.position.set(0, 5, 0);
+    this.scene.add(hemi);
+
+    // Gentle global ambient lift.
+    this.scene.add(new THREE.AmbientLight(0xffffff, 0.18));
+  }
+
+  // --- post-processing -------------------------------------------------------
+  _setupComposer() {
+    const dpr = this.renderer.getPixelRatio();
+    const buf = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+
+    this.composer = new EffectComposer(this.renderer);
+    this.composer.setPixelRatio(dpr);
+
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    this.composer.addPass(this.renderPass);
+
+    // Ground-truth ambient occlusion (subtle contact darkening in cavities).
+    this.gtao = new GTAOPass(this.scene, this.camera, buf.x, buf.y);
+    this.gtao.output = GTAOPass.OUTPUT.Default;
+    this.gtao.blendIntensity = 0.7;
+    this.gtao.updateGtaoMaterial({
+      radius: 0.45,
+      distanceExponent: 1.0,
+      thickness: 1.0,
+      scale: 1.0,
+      samples: 16,
+      screenSpaceRadius: false,
+    });
+    this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 16 });
+    this.composer.addPass(this.gtao);
+
+    // Subtle bloom — only the emissive lamps/screens glow, not the whole room.
+    // Low strength + high threshold so the bright daylight windows don't bleed
+    // their glow across the scene and wash everything out.
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(buf.x, buf.y), 0.12, 0.4, 0.95);
+    this.composer.addPass(this.bloom);
+
+    // Final tone mapping + sRGB conversion (reads renderer.toneMapping/exposure).
+    this.outputPass = new OutputPass();
+    this.composer.addPass(this.outputPass);
+
+    const { clientWidth: w, clientHeight: h } = this._size();
+    this.composer.setSize(w, h);
   }
 
   /** Add an Object3D (or anything with .isObject3D) to the scene. */
@@ -86,17 +174,18 @@ export class SceneManager {
   /**
    * Start the render loop. updateFn receives dt in seconds each frame and is
    * called BEFORE controls.update()/render so game logic drives the frame.
+   * Renders through the EffectComposer.
    * @param {(dt:number)=>void} updateFn
    */
   start(updateFn) {
     this._updateFn = updateFn || null;
-    this._clock.start();
     const tick = () => {
       this._raf = requestAnimationFrame(tick);
-      const dt = Math.min(this._clock.getDelta(), 0.05); // clamp big stalls
+      this._timer.update();
+      const dt = Math.min(this._timer.getDelta(), 0.05); // clamp big stalls
       if (this._updateFn) this._updateFn(dt);
       this.controls.update();
-      this.renderer.render(this.scene, this.camera);
+      this.composer.render(dt);
     };
     tick();
   }
@@ -107,12 +196,17 @@ export class SceneManager {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.composer.setSize(w, h);
   }
 
   dispose() {
     cancelAnimationFrame(this._raf);
     window.removeEventListener('resize', this._onResize);
     this.controls.dispose();
+    if (this.composer) this.composer.dispose();
+    if (this._envRT) this._envRT.dispose();
+    if (this._pmrem) this._pmrem.dispose();
     this.renderer.dispose();
   }
 }

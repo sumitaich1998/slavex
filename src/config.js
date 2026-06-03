@@ -10,6 +10,8 @@ export const API_BASE = '';
 export const API_PORT = 8787;
 
 // Network timeout (ms) the client waits for /api/command before giving up.
-// The server enforces its own 30s brain timeout; this is a slightly larger
-// client-side guard so the server's fallback has time to return.
-export const COMMAND_TIMEOUT_MS = 35000;
+// The brain runs a heavy reasoning model (Opus 4.8 Max Thinking) and a single
+// command can legitimately take a minute or more. This client-side guard is
+// intentionally generous so we never abort a request that is still thinking;
+// the server returns its own fallback long before this fires in practice.
+export const COMMAND_TIMEOUT_MS = 120000;

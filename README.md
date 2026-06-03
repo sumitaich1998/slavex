@@ -1,105 +1,204 @@
 # slavex
 
-A 3D humanoid in a browser apartment whose **brain is an LLM**. You speak (or type)
-a natural-language command; a backend asks the `cursor-agent` CLI to translate it
-into a structured JSON **Action** (target joint rotations / movement); the frontend
-smoothly applies it so the character performs (almost) anything.
+A man stands in a furnished 3D apartment in your browser. **You speak (or type) a
+command** and he does it — anything. A backend "brain" (the `cursor-agent` CLI
+running a reasoning LLM) translates your natural language into a structured JSON
+**Action** of joint rotations / movement, and the frontend's `PoseEngine` smoothly
+applies it. There are **no hardcoded commands**: the brain infers plausible,
+anatomically-correct joint angles for whatever you ask.
 
-This repo is **Phase 0: the foundation** — the project scaffold, the locked shared
-contracts, and a minimal-but-fully-wired end-to-end pipeline. Graphics, voice UX,
-the furnished apartment, and the motion engine are intentionally minimal; later
-phases upgrade them **without changing the contracts** below.
+Two switchable bodies share the exact same motion pipeline:
 
-## Prerequisites
+- **Mannequin** (default) — a clean articulated artist's mannequin, generated
+  directly from the canonical skeleton, so every joint is exact by construction.
+- **Realistic human** — a real rigged humanoid GLB (a Mixamo *Xbot*, with full
+  fingers + legs), driven by the *same* canonical poses via skeleton retargeting.
 
-- **Node** ≥ 20 (built on v25). Uses ES modules (`"type":"module"`).
-- **Chrome** — voice input uses the Web Speech API (Chrome recommended). A text
-  box is always available as a fallback.
-- **`cursor-agent`** installed and logged in. The brain runs:
-  `cursor-agent -p '<PROMPT>' --output-format json --mode ask --trust --model composer-2.5-fast`
-  (`--mode ask` = read-only so the brain can't edit files; `--trust` is required.)
+```
+voice / text ──▶ POST /api/command ──▶ brain (cursor-agent + LLM) ──▶ Action(JSON)
+            ◀── PoseEngine.apply ◀── CharacterManager (mannequin | human) ◀──┘
+```
 
-## Run
+## Requirements
+
+- **Node ≥ 20** (built & tested on v25). ES modules (`"type":"module"`).
+- **Google Chrome** (recommended) for **voice input** — it uses the Web Speech
+  API. A text box is always available as a fallback, so any modern browser works
+  for typed commands.
+- **`cursor-agent`** installed **and logged in** — this is the man's brain. Verify
+  with `cursor-agent --version` and `cursor-agent status`. The server runs it
+  headlessly in read-only mode:
+  `cursor-agent -p '<PROMPT>' --output-format json --mode ask --trust --model <BRAIN_MODEL>`
+  (`--mode ask` = read-only so the brain can't edit files; `--trust` is required).
+  If `cursor-agent` is missing or not logged in, the app still runs — it falls
+  back to a deterministic keyword matcher so the pipeline never breaks (replies
+  are prefixed `(brain offline)`).
+
+## Install & run
 
 ```bash
 npm install
-npm run dev      # vite (http://localhost:5173) + api (http://localhost:8787)
 ```
 
-Open **http://localhost:5173**, then tap the mic or type a command:
-`raise your right arm`, `wave`, `sit down`, `walk to the kitchen`, `T-pose`.
+**Development** (hot-reloading frontend + API, with the Vite dev server proxying
+`/api` to the brain server):
 
-Production-style (build + serve everything from the API origin):
+```bash
+npm run dev          # Vite → http://localhost:5173   +   API → http://localhost:8787
+```
+
+Open **http://localhost:5173**.
+
+**Production** (build the frontend, then serve the static app *and* the API from a
+single origin):
 
 ```bash
 npm run build
-npm start         # serves dist + api on http://localhost:8787
+npm start            # everything on http://localhost:8787
 ```
 
-## How the brain works
+Open **http://localhost:8787**. Health check: `curl http://localhost:8787/api/health` → `{"ok":true}`.
 
-1. The frontend POSTs `{ text, state }` to `/api/command`.
-2. `server/brainPrompt.js` builds a prompt (rotation convention + joint names +
-   Action schema + calibration examples + current state).
-3. `server/brain.js` runs `cursor-agent` (30s timeout), extracts the JSON Action
-   from the envelope's `.result`, and `normalizeAction()`s it.
-4. On any error/timeout it returns a deterministic keyword **fallback** so the
-   pipeline never breaks.
-5. The frontend `PoseEngine` interpolates the character toward the Action.
+## Using it
 
-## Shared contracts (the locked surface other code builds against)
+Tap the **mic** (Chrome) and speak, or **type** a command and press Enter / Send.
+Tap **?** for examples. Try:
 
-### Rotation convention (`src/character/rig.js` → `CONVENTION`)
-A pose is `{ jointName: [x,y,z] }` of **absolute LOCAL Euler angles in degrees**,
-applied `obj.rotation.set(degToRad(x),degToRad(y),degToRad(z))` in order `XYZ`.
-Each joint's local **+Y points along the bone toward its child**; the character
-stands at the origin facing **world +Z** (+X = its right, +Y = up). Omitted joints
-keep their current value. See `CONVENTION` + `CALIBRATION_POSES` for worked values.
+- `raise your right arm` · `T-pose` · `wave` · `point your left index finger down`
+- `sit down` · `stand up` · `bend over` · `look up`
+- `walk to the kitchen` · `walk to the couch and wave` · `turn around`
 
-### `src/character/rig.js`
-- `CONVENTION: string`
-- `JOINTS: Array<{name,parent,offset,geo,rest}>` (parent-before-child)
-- `JOINT_NAMES: string[]` — 51 joints (Hips, Spine, Chest, Neck, Head; Left/Right
-  Shoulder/UpperArm/Forearm/Hand; 5 fingers × 3 segments per hand; Left/Right
-  UpLeg/Leg/Foot/Toe).
-- `REST_POSE: { [name]: [x,y,z] }`
-- `CALIBRATION_POSES: { tpose, arms_up, wave_right, point_down_left_index, sit }`
+Switch bodies anytime with the **Mannequin / Realistic human** toggle (top-right);
+your choice is remembered in `localStorage`. Drag to orbit the camera (scroll to
+zoom).
 
-### `src/protocol.js`
-- `DEFAULT_DURATION_MS = 800`
-- `normalizeAction(raw) -> Action` (permissive, never throws). **Action**:
-  `{ say?, durationMs, pose?, sequence?{loop?,frames[]}, moveTo?{target?,x?,z?,faceDeg?}, root?{x?,y?,z?,faceDeg?}, lookAt? }`
+### How commands flow
 
-### Classes
-- `SceneManager(canvas)` → `scene, camera, renderer, controls, add(obj), start(updateFn)`
-- `Apartment()` → `object3D, locations` (named `{x,z,faceDeg}` nav targets)
-- `Character()` → `object3D, joints, getJoint(name), update(dt)`
-- `PoseEngine(character, locations)` → `apply(action), update(dt), getStateSummary()`
-- `Voice({onResult,onInterim,onStateChange})` → `start, stop, toggle, listening, supported`
-- `Hud({onMicToggle})` → `setTranscript, setStatus, setThinking, addLog`
+1. The frontend POSTs `{ text, state }` to `/api/command` (`state` = a compact
+   summary of the body's current position/posture from `PoseEngine.getStateSummary()`).
+2. `server/brainPrompt.js` builds a prompt: the rotation convention, the exact
+   joint names, the Action schema, worked calibration examples, the relevant
+   **motion skills**, and the current state.
+3. `server/brain.js` runs `cursor-agent`, extracts the JSON Action from the
+   envelope, and `normalizeAction()`s it (permissive, never throws).
+4. The frontend `PoseEngine` interpolates the body toward the Action
+   (quaternion-slerp poses, a procedural walk cycle, look-at, and subtle idle life).
 
-### Server
-- `server/brain.js` → `think(text, state) -> Promise<Action>`
-- `server/brainPrompt.js` → `buildPrompt(text, state) -> string`
+## The brain model & latency
 
-## File tree
+The default model is **Opus 4.8 Max Thinking (fast)** — `claude-opus-4-8-thinking-max-fast`.
+It *reasons* before answering, so a single command legitimately takes **~15–60+
+seconds**. The HUD shows a live "thinking…" timer; the client waits up to 120s and
+the server falls back to a deterministic Action at 100s so you're never left
+hanging.
+
+Pick the model with the **`BRAIN_MODEL`** env var (no code changes):
+
+```bash
+# Faster, still smart:
+BRAIN_MODEL=claude-opus-4-8-thinking-low-fast npm start
+# Much faster, lighter reasoning:
+BRAIN_MODEL=composer-2.5-fast npm start
+```
+
+Other tunables: `BRAIN_TIMEOUT_MS` (server-side hard timeout, default 100000),
+`PORT` (default 8787).
+
+## The two bodies & bringing your own
+
+Both bodies live behind `CharacterManager` and are driven by identical canonical
+poses, so switching is instant and seamless.
+
+- **Mannequin** — built from `src/character/rig.js` (51 joints incl. 5 fingers ×
+  3 per hand). Exact by construction; the precision reference.
+- **Realistic human** — `public/models/human.glb`, mapped to the canonical rig and
+  driven through `src/character/retarget.js` (rotation-only retargeting; auto
+  upright/facing alignment; scaled to ~1.8 m with feet on the floor). It is only
+  offered in the UI once it has loaded and is verified to have fingers + legs.
+
+**Drop in your own avatar:** replace `public/models/human.glb`, or point at any
+URL/path:
+
+```bash
+CHARACTER_GLB=/models/my-avatar.glb npm run dev    # or set globalThis.CHARACTER_GLB
+```
+
+Any humanoid GLB with a Mixamo / Ready Player Me–style skeleton (bones like
+`…Hips`, `…LeftArm`, `…LeftHandIndex1`, `…LeftUpLeg`; an optional `mixamorig:`
+prefix is handled) works. It must include **finger and leg bones** or it is
+rejected and the app stays mannequin-only.
+
+> Note: the Ready Player Me CDN was unreachable when this build was assembled, so
+> a **Mixamo Xbot** is bundled as the default realistic human.
+
+## Motion skills
+
+Atomic, composable motion primitives live in **`.cursor/skills/`** — `move-arm`,
+`move-hand-and-fingers`, `move-leg`, `move-head-and-neck`, `move-torso`, `walk`,
+`turn-and-face`, `sit-and-stand`, and `balance-and-posture`. Each `SKILL.md`
+documents the exact joint names and calibrated example angles for one body region.
+`server/skills.js` loads them and `brainPrompt.js` injects the relevant ones into
+every prompt, so the brain composes complex commands ("point up" = arm + fingers)
+from reliable building blocks. `cursor-agent` also auto-discovers these skills.
+
+## Testing
+
+A headless end-to-end test drives the real production server with software WebGL,
+checks the console, screenshots the pipeline (default → arm raise → finger pose →
+body switch → one real brain command), and asserts the character renders and moves:
+
+```bash
+npm run build && npm start           # in one terminal
+node scripts/e2e.mjs                 # in another → writes screenshots/0*.png
+node scripts/test-brain.mjs "wave"   # quick standalone brain round-trip check
+```
+
+(`scripts/` uses Playwright + Chromium: `npm i -D playwright && npx playwright install chromium`.)
+
+## Troubleshooting
+
+- **Mic does nothing / "mic error"** — voice needs Chrome and microphone
+  permission (and a secure context: `localhost` is fine). Click the mic and allow
+  access; otherwise just type. Other browsers show
+  "voice not supported — use the text box".
+- **Commands take a long time** — expected: the default Opus model thinks for
+  tens of seconds. Watch the HUD timer, or switch to a faster `BRAIN_MODEL`
+  (see above).
+- **"error — is the API server running?"** — start the backend: `npm run dev`
+  (dev) or `npm start` (prod). Confirm `curl http://localhost:8787/api/health`.
+- **Replies say "(brain offline)"** — `cursor-agent` isn't installed/logged in or
+  errored; the deterministic fallback handled the command. Run `cursor-agent status`.
+- **"Realistic human" toggle is disabled** — the GLB failed to load or lacks
+  finger/leg bones; the app runs mannequin-only. Check the console for the
+  `[CharacterHuman]` skeleton report.
+
+## Project layout
 
 ```
+index.html             canvas + boot screen
 src/
-  main.js            entry: wires everything (+ text-input fallback)
-  config.js          API_BASE and shared constants
-  protocol.js        Action schema + normalizeAction()  [CONTRACT]
+  main.js              wires the whole pipeline (+ window.slavex debug handles)
+  config.js            API_BASE, COMMAND_TIMEOUT_MS
+  protocol.js          Action schema + normalizeAction()            [CONTRACT]
   character/
-    rig.js           joints, rest pose, calibration, convention  [CONTRACT]
-    Character.js     builds the Object3D joint hierarchy + meshes
-    PoseEngine.js    applies/interpolates actions, locomotion, sequences
+    rig.js             joints, rest pose, calibration, convention   [CONTRACT]
+    CharacterManager.js holds + drives both bodies as one
+    CharacterMannequin.js  generated articulated mannequin (default)
+    CharacterHuman.js   loads + drives the rigged GLB
+    retarget.js         canonical-pose → GLB skeleton retargeting
+    PoseEngine.js       interpolation, walk cycle, look-at, idle
+    Character.js        back-compat shim (re-exports)
   scene/
-    SceneManager.js  renderer, camera, controls, lights, loop
-    Apartment.js     placeholder room + named locations
-  voice/Voice.js     Web Speech API wrapper
-  ui/Hud.js          DOM overlay (mic, transcript, status, log)
+    SceneManager.js     renderer, camera, lights, IBL, post-FX, loop
+    Apartment.js        furnished apartment + named nav locations
+    materials.js        PBR material / geometry / texture library
+  voice/Voice.js        Web Speech API wrapper
+  ui/Hud.js             on-screen overlay (mic, input, body toggle, log)
 server/
-  index.js           express: /api/health, /api/command, static dist in prod
-  brain.js           think(): cursor-agent + fallback
-  brainPrompt.js     builds the brain prompt
+  index.js              Express: /api/health, /api/command, static dist in prod
+  brain.js              think(): cursor-agent + deterministic fallback
+  brainPrompt.js        builds the brain prompt
+  skills.js             loads .cursor/skills/*/SKILL.md
+public/models/human.glb realistic-human asset (Mixamo Xbot)
+scripts/                e2e.mjs (headless test) + test-brain.mjs
 ```

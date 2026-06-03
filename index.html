@@ -2,16 +2,80 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>slavex</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b0d14" />
+    <meta
+      name="description"
+      content="slavex — speak or type a command and watch a 3D humanoid in an apartment perform it. The brain is an LLM."
+    />
+    <title>slavex · voice-controlled 3D human</title>
     <style>
-      html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #11131a; }
-      #app { display: block; width: 100vw; height: 100vh; }
-      * { box-sizing: border-box; }
+      :root {
+        color-scheme: dark;
+        --slx-bg-0: #0b0d14;
+        --slx-bg-1: #121624;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        width: 100%;
+        overflow: hidden;
+        background:
+          radial-gradient(1200px 800px at 70% -10%, #1c2340 0%, rgba(28, 35, 64, 0) 60%),
+          radial-gradient(900px 700px at -10% 110%, #1a1530 0%, rgba(26, 21, 48, 0) 55%),
+          linear-gradient(180deg, var(--slx-bg-1) 0%, var(--slx-bg-0) 100%);
+        color: #e7e9ee;
+        font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+          Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+        overscroll-behavior: none;
+        touch-action: none;
+      }
+
+      /* The 3D viewport fills the screen and sits beneath the HUD overlay. */
+      #app {
+        position: fixed;
+        inset: 0;
+        display: block;
+        width: 100%;
+        height: 100%;
+        z-index: 0;
+        outline: none;
+        touch-action: none;
+      }
+
+      /* Brief boot hint shown until the module + scene take over the canvas. */
+      #slx-boot {
+        position: fixed;
+        inset: 0;
+        z-index: 1;
+        display: grid;
+        place-items: center;
+        font-size: 13px;
+        letter-spacing: 0.04em;
+        color: rgba(231, 233, 238, 0.5);
+        pointer-events: none;
+        transition: opacity 0.6s ease;
+      }
     </style>
   </head>
   <body>
     <canvas id="app"></canvas>
+    <div id="slx-boot">loading slavex…</div>
+    <noscript>
+      <div style="position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center">
+        slavex needs JavaScript enabled. For voice input, Chrome is recommended.
+      </div>
+    </noscript>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

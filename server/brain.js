@@ -15,8 +15,13 @@ import { normalizeAction } from '../src/protocol.js';
 import { REST_POSE, CALIBRATION_POSES } from '../src/character/rig.js';
 
 const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const BRAIN_TIMEOUT_MS = 30000;
-const MODEL = 'composer-2.5-fast';
+// Opus 4.8 Max *thinks* before answering, so it can take tens of seconds. Give it
+// plenty of headroom before the deterministic fallback kicks in. macOS has no
+// `timeout` command, so the timeout is implemented in Node (spawn + kill below).
+const BRAIN_TIMEOUT_MS = Number(process.env.BRAIN_TIMEOUT_MS) || 100000;
+// Default to Opus 4.8 1M Max Thinking Fast (verified slug via `cursor-agent models`).
+// Overridable via env so we can A/B faster models without editing code.
+const MODEL = process.env.BRAIN_MODEL || 'claude-opus-4-8-thinking-max-fast';
 
 // Session reuse: keep context across commands so relative requests ("raise it
 // higher") work. Reset on any error to avoid poisoning future calls.

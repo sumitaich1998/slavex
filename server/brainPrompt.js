@@ -8,8 +8,179 @@
 // =============================================================================
 
 import { CONVENTION, JOINT_NAMES, CALIBRATION_POSES } from '../src/character/rig.js';
+import { loadSkills, selectSkills, expandSubskills, ALWAYS_ON_SKILL } from './skills.js';
 
 const j = (obj) => JSON.stringify(obj);
+
+// -----------------------------------------------------------------------------
+// Skills section — PROGRESSIVE DISCLOSURE (scales to 100+ skills)
+// -----------------------------------------------------------------------------
+// The prompt must stay bounded no matter how big the skill library grows, so we:
+//   * ALWAYS show a CATALOG of EVERY skill so the model knows the full vocabulary
+//     and can compose freely. The catalog ADAPTS to library size to stay bounded:
+//     with a small library each line carries a short description; as the library
+//     grows we drop to `name [category]`, then group names by category. Either
+//     way, EVERY skill is listed and the catalog never exceeds CATALOG_BUDGET.
+//   * Inject the FULL BODY of ONLY the few skills selectSkills() ranks highest for
+//     THIS command, PLUS the ATOMIC subskills those composites declare (COMPOSITION
+//     via `subskills:` — resolved by expandSubskills), so the brain sees both the
+//     high-level recipe and its building blocks. The whole injected set is capped by
+//     count AND a total character budget; extras are left to the catalog. This keeps
+//     the expensive part (bodies) constant-sized no matter how big the library gets.
+const MAX_PRIMARY_SKILLS = 5; // top-ranked composite/atomic bodies to inject first
+const MAX_BODY_SKILLS = 8; // HARD cap on TOTAL injected bodies (primaries + subskills + balance)
+const BODY_BUDGET = 9000; // ...AND a total injected-body character budget
+const CATALOG_BUDGET = 4500; // max chars for the always-present catalog of ALL skills
+// With a fixed prompt base (~7.5k), these caps keep the whole prompt well under
+// ~22k chars no matter how many skills exist (the slow, expensive part is the
+// bodies — hard-capped — while the catalog stays cheap and bounded too).
+
+/** First sentence of a description, hard-capped, so catalog lines stay short. */
+function shortDescription(desc, max) {
+  const d = String(desc || '').replace(/\s+/g, ' ').trim();
+  if (!d) return '(no description)';
+  const m = d.match(/^(.{0,200}?[.!?])(\s|$)/);
+  let out = m ? m[1] : d;
+  if (out.length > max) out = `${out.slice(0, max - 1).trimEnd()}…`;
+  return out;
+}
+
+/**
+ * Build the catalog of EVERY skill, bounded by CATALOG_BUDGET. Degrades from
+ * "name [category]: short description" -> "name [category]" -> grouped-by-category
+ * so the prompt stays bounded regardless of how many skills exist.
+ */
+function buildCatalog(all) {
+  const cat = (s) => (s.category ? ` [${s.category}]` : '');
+
+  // Tier 1: rich — one line per skill with a short description.
+  const detailed = all.map((s) => `- ${s.name}${cat(s)}: ${shortDescription(s.description, 140)}`);
+  if (detailed.join('\n').length <= CATALOG_BUDGET) return detailed.join('\n');
+
+  // Tier 2: compact — one line per skill, name + category only.
+  const compact = all.map((s) => `- ${s.name}${cat(s)}`);
+  if (compact.join('\n').length <= CATALOG_BUDGET) return compact.join('\n');
+
+  // Tier 3: grouped — names only, grouped by category (still lists every skill).
+  const byCat = new Map();
+  for (const s of all) {
+    const c = s.category || 'other';
+    if (!byCat.has(c)) byCat.set(c, []);
+    byCat.get(c).push(s.name);
+  }
+  const grouped = [...byCat.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([c, names]) => `- ${c}: ${names.sort().join(', ')}`)
+    .join('\n');
+  if (grouped.length <= CATALOG_BUDGET) return grouped;
+  // Extreme library: truncate at a line boundary so the prompt stays bounded.
+  const cut = grouped.slice(0, CATALOG_BUDGET);
+  const lastNl = cut.lastIndexOf('\n');
+  return `${(lastNl > 0 ? cut.slice(0, lastNl) : cut).trimEnd()}\n- … (catalog truncated to stay within budget)`;
+}
+
+/** Full injected body for a relevant skill, labelled with its category. A
+ *  `subskill` is an atomic building block pulled in because a selected composite
+ *  references it via `subskills:` — label it so the model sees the relationship. */
+function renderBody(s, kind) {
+  const cat = s.category ? ` [${s.category}]` : '';
+  const tag = kind === 'subskill' ? ' (atomic building block)' : '';
+  return `--- SKILL: ${s.name}${cat}${tag} ---\n${s.body}`;
+}
+
+function truncateBody(text, max) {
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 16)).trimEnd()}\n… (truncated)`;
+}
+
+/** Build the SKILLS section: a full compact catalog + bounded relevant bodies. */
+function buildSkillsSection(text) {
+  let all = [];
+  try {
+    all = loadSkills();
+  } catch {
+    all = [];
+  }
+  if (!all.length) return '';
+
+  // Catalog: EVERY skill, adaptively compacted to stay bounded at 100+ skills.
+  const catalog = buildCatalog(all);
+
+  // Bodies: the most relevant skills FIRST, then the ATOMIC subskills those
+  // composites declare (composition) — all bounded by count AND character budget.
+  let selected = [];
+  try {
+    selected = selectSkills(text, { max: MAX_PRIMARY_SKILLS });
+  } catch {
+    selected = [];
+  }
+
+  const balance = selected.find((s) => s.name === ALWAYS_ON_SKILL) || null;
+  const primaries = selected.filter((s) => s.name !== ALWAYS_ON_SKILL);
+
+  // COMPOSITION: resolve the atomic building blocks referenced by the selected
+  // composites (deduped; never re-including a primary or the always-on modifier).
+  let subskillObjs = [];
+  try {
+    subskillObjs = expandSubskills(primaries, {
+      exclude: balance ? new Set([balance.name]) : undefined,
+    });
+  } catch {
+    subskillObjs = [];
+  }
+
+  // Reserve room for the always-on posture modifier so it's never trimmed out.
+  const balanceBody = balance ? renderBody(balance) : '';
+  let budget = BODY_BUDGET - balanceBody.length;
+  let slots = MAX_BODY_SKILLS - (balance ? 1 : 0);
+
+  // Ordering: the TOP match first, then the ATOMIC building blocks composed by the
+  // top COMPOSITE (so a command that selects several near-duplicate composites —
+  // e.g. five point-*/dance variants — still surfaces the primitives, not just
+  // variants), then the remaining primaries, then any other resolved subskills.
+  // All bounded by the count/char budget below.
+  const topComposite = primaries.find((s) => s.subskills && s.subskills.length) || null;
+  const topSubNames = new Set((topComposite && topComposite.subskills) || []);
+  const topSubs = subskillObjs.filter((s) => topSubNames.has(s.name));
+  const restSubs = subskillObjs.filter((s) => !topSubNames.has(s.name));
+  const candidates = [
+    ...(primaries[0] ? [{ s: primaries[0], kind: 'primary' }] : []),
+    ...topSubs.map((s) => ({ s, kind: 'subskill' })),
+    ...primaries.slice(1).map((s) => ({ s, kind: 'primary' })),
+    ...restSubs.map((s) => ({ s, kind: 'subskill' })),
+  ];
+
+  const chosen = [];
+  for (const { s, kind } of candidates) {
+    if (slots <= 0) break;
+    let body = renderBody(s, kind);
+    if (body.length > budget) {
+      // Always inject at least the single most relevant PRIMARY skill (truncated
+      // if huge); skip the rest — the model still sees them in the catalog.
+      if (chosen.length === 0 && kind === 'primary' && budget > 400) {
+        body = truncateBody(body, budget);
+      } else {
+        continue;
+      }
+    }
+    chosen.push(body);
+    budget -= body.length;
+    slots -= 1;
+  }
+  if (balanceBody) chosen.push(balanceBody);
+
+  const details = chosen.join('\n\n');
+
+  return `
+MOTION SKILLS — reusable motions you COMPOSE to build the Action. A single command often needs several (e.g. "point up" = move-arm + move-hand-and-fingers). Skills are LAYERED: ATOMIC skills move one body part/primitive (move-arm, move-leg, move-torso, …); COMPOSITE skills (dances, sports, exercises, whole-body gestures, navigation) are built FROM those atomics and list them under "Composes". The CATALOG lists EVERY available skill so you know what exists; full step-by-step guidance (exact joints + example angles) is shown only for the skills most relevant to THIS command, together with the atomic building blocks they compose. If a fitting skill is only in the catalog, infer it from its name/category and the conventions above — and prefer a specific named skill over a generic one when both fit.
+
+SKILL CATALOG (every available skill — name [category]; descriptions shown when the library is small):
+${catalog}
+
+RELEVANT SKILL DETAILS (full guidance for the skills closest to this command, plus the atomic building blocks they compose):
+${details}
+`;
+}
 
 /**
  * @param {string} text   the user's natural-language command
@@ -57,6 +228,13 @@ export function buildPrompt(text, state) {
       action: { durationMs: 2500, moveTo: { target: 'kitchen' }, say: 'On my way to the kitchen.' },
     },
     {
+      // Bare "walk"/"walk forward": translate a few meters ahead in the current
+      // facing (here position {x:0,z:0}, faceDeg 0 => forward is +Z). NEVER a leg
+      // "sequence" — that flaps the legs in place without moving.
+      cmd: 'walk forward (state.position {x:0,z:0}, faceDeg:0)',
+      action: { durationMs: 2400, moveTo: { x: 0, z: 2.5 }, say: 'Walking forward.' },
+    },
+    {
       cmd: 'point your left index finger downward',
       action: { durationMs: 700, pose: CALIBRATION_POSES.point_down_left_index, say: 'Pointing down.' },
     },
@@ -82,7 +260,7 @@ ACTION JSON SCHEMA (all fields optional except durationMs; output ONLY fields yo
     "loop": true | number,             // true = loop forever, N = repeat N times
     "frames": [ { "t": 0..1, "pose": {..}, "root": { "x":n,"y":n,"z":n,"faceDeg":n } } ]
   },
-  "moveTo": { "target": "<locationName>", "faceDeg": number },  // walk to a named place
+  "moveTo": { "target": "<locationName>", "x": number, "z": number, "faceDeg": number },  // WALK: target=named place OR x,z=a point to walk to
   "root": { "x":n, "y":n, "z":n, "faceDeg":n },  // move/turn the whole body; y<0 lowers (e.g. sitting)
   "lookAt": [x,y,z]
 }
@@ -91,13 +269,17 @@ RULES:
 - Output ONE valid MINIFIED JSON object. NO markdown, NO code fences, NO prose before or after.
 - Angles are in DEGREES, clamped to [-180,180]. Only include joints you intend to change.
 - Prefer "pose" for static postures, "sequence" for repeated/animated motions, "moveTo" for going to a place.
-- For movement, use moveTo with a target chosen from the AVAILABLE LOCATIONS below.
+- WALKING ALWAYS TRANSLATES THE BODY — use "moveTo", NEVER a leg-lifting "sequence". The engine generates the step cycle automatically while traveling; a leg/knee "sequence" only flaps the legs in place and is WRONG for "walk".
+  - Named place ("walk to the kitchen") -> moveTo:{"target":"<one of AVAILABLE LOCATIONS>"}.
+  - Bare/forward walk ("walk", "walk around", "walk forward", "walk a few steps", "pace") -> walk a few meters ahead of the CURRENT position in the CURRENT facing. With state.position {x,z} and state.faceDeg (0=+Z, 90=+X): x'=x+sin(faceDeg)*d, z'=z+cos(faceDeg)*d (d~2.5), then moveTo:{"x":x',"z":z'}.
+  - Only use a leg "sequence" when the command EXPLICITLY says to stay put ("march in place", "in place", "on the spot").
+- FURNITURE: the CURRENT BODY STATE may include "seats" and/or "beds" (named furniture you can sit or lie on). To sit on / lie on a named piece, emit moveTo:{"target":"<that furniture name>"} TOGETHER WITH the sitting/lying pose — the engine places the body on the furniture. Do NOT sit/lie in place when a piece of furniture is named; only sit in place (lower root.y) when no furniture is named.
 - Keep motions physically plausible (don't break joints past human limits).
 - Use the worked examples as the ground truth for what angle numbers produce what posture.
 
 WORKED EXAMPLES (command -> Action):
 ${exampleText}
-
+${buildSkillsSection(text)}
 AVAILABLE LOCATIONS: ${locations}
 
 CURRENT BODY STATE: ${j(state || {})}

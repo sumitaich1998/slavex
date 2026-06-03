@@ -1,20 +1,25 @@
 // =============================================================================
 // main.js  —  entry point. Wires the whole end-to-end pipeline together:
 //   voice/text  ->  POST /api/command  ->  brain (cursor-agent)  ->  Action
-//               ->  PoseEngine.apply   ->  Character moves in the SceneManager.
+//               ->  PoseEngine.apply   ->  CharacterManager moves in the scene.
 // =============================================================================
 
 import * as THREE from 'three';
 import { SceneManager } from './scene/SceneManager.js';
 import { Apartment } from './scene/Apartment.js';
-import { Character } from './character/Character.js';
+import { CharacterManager } from './character/CharacterManager.js';
 import { PoseEngine } from './character/PoseEngine.js';
 import { Voice } from './voice/Voice.js';
 import { Hud } from './ui/Hud.js';
+import * as rig from './character/rig.js';
 import { API_BASE, COMMAND_TIMEOUT_MS } from './config.js';
 
+const BODY_KEY = 'slavex.body';
+const DEFAULT_BODY = 'mannequin';
+
 // --- scene / world -----------------------------------------------------------
-const canvas = document.getElementById('app') || document.body.appendChild(document.createElement('canvas'));
+const canvas =
+  document.getElementById('app') || document.body.appendChild(document.createElement('canvas'));
 canvas.id = 'app';
 
 const scene = new SceneManager(canvas);
@@ -22,18 +27,40 @@ const scene = new SceneManager(canvas);
 const apartment = new Apartment();
 scene.add(apartment.object3D);
 
-const character = new Character();
-scene.add(character.object3D);
+// CharacterManager owns one or more swappable bodies (mannequin / human) behind a
+// single Object3D. PoseEngine drives it exactly like the old single Character.
+const characterManager = new CharacterManager();
+scene.add(characterManager.object3D);
 
-const poseEngine = new PoseEngine(character, apartment.locations);
+const poseEngine = new PoseEngine(characterManager, apartment.locations);
 
 scene.start((dt) => {
-  character.update(dt);
+  characterManager.update(dt);
   poseEngine.update(dt);
 });
 
+// Drop the boot hint once the render loop is running.
+const boot = document.getElementById('slx-boot');
+if (boot) {
+  boot.style.opacity = '0';
+  setTimeout(() => boot.remove(), 700);
+}
+
 // --- HUD + voice -------------------------------------------------------------
-const hud = new Hud({ onMicToggle: () => voice.toggle() });
+const savedBody = localStorage.getItem(BODY_KEY) || DEFAULT_BODY;
+
+const hud = new Hud({
+  onMicToggle: () => voice.toggle(),
+  onSubmit: (text) => {
+    hud.addLog('you', text);
+    runCommand(text);
+  },
+  onSelectBody: (which) => {
+    characterManager.setActive(which);
+    localStorage.setItem(BODY_KEY, which);
+    hud.setActiveBody(characterManager.getActive());
+  },
+});
 
 const voice = new Voice({
   onResult: (text) => {
@@ -55,6 +82,28 @@ const voice = new Voice({
     }
   },
 });
+
+// --- body selection: persistence + availability ------------------------------
+// Reflect the saved choice immediately where possible (mannequin is always
+// available); the realistic human only becomes selectable once it has loaded.
+hud.setActiveBody(characterManager.getActive());
+
+(async () => {
+  try {
+    await characterManager.ready;
+  } catch (err) {
+    console.error('[characterManager.ready]', err);
+    hud.addLog('sys', `character failed to load: ${err?.message || err}`);
+  }
+
+  const available = characterManager.availableBodies();
+  if (available.includes(savedBody) && savedBody !== characterManager.getActive()) {
+    characterManager.setActive(savedBody);
+  }
+  // Now that we know what's really usable, populate the selector (this reveals
+  // the 'human' option only when it's available) and reflect the active body.
+  hud.setBodyOptions(characterManager.availableBodies(), characterManager.getActive());
+})();
 
 // --- command pipeline --------------------------------------------------------
 let inFlight = false;
@@ -90,8 +139,13 @@ async function runCommand(text) {
     hud.setStatus('ready');
   } catch (err) {
     console.error('[runCommand]', err);
-    hud.addLog('sys', `command failed: ${err?.message || err}`);
-    hud.setStatus('error — is the API server running? (npm run dev)');
+    if (err?.name === 'AbortError') {
+      hud.addLog('sys', `command timed out after ${Math.round(COMMAND_TIMEOUT_MS / 1000)}s`);
+      hud.setStatus('timed out — the brain took too long');
+    } else {
+      hud.addLog('sys', `command failed: ${err?.message || err}`);
+      hud.setStatus('error — is the API server running? (npm run dev)');
+    }
   } finally {
     clearTimeout(timer);
     hud.setThinking(false);
@@ -101,68 +155,16 @@ async function runCommand(text) {
 
 window.runCommand = runCommand;
 
-// --- text input fallback (so commands can be typed without a mic) ------------
-// Kept simple and self-contained here; useful for testing the whole pipeline.
-(function mountTextInput() {
-  const form = document.createElement('form');
-  form.setAttribute('autocomplete', 'off');
-  Object.assign(form.style, {
-    position: 'fixed',
-    right: '12px',
-    bottom: '12px',
-    display: 'flex',
-    gap: '8px',
-    zIndex: '10',
-  });
-
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.placeholder = 'Type a command (e.g. "raise your right arm")';
-  Object.assign(input.style, {
-    width: 'min(360px, 60vw)',
-    padding: '10px 12px',
-    borderRadius: '10px',
-    border: '1px solid rgba(255,255,255,.15)',
-    background: 'rgba(16,18,26,.7)',
-    color: '#e7e9ee',
-    fontSize: '14px',
-    outline: 'none',
-  });
-
-  const btn = document.createElement('button');
-  btn.type = 'submit';
-  btn.textContent = 'Send';
-  Object.assign(btn.style, {
-    padding: '10px 14px',
-    borderRadius: '10px',
-    border: 'none',
-    background: '#2b6cf6',
-    color: '#fff',
-    fontSize: '14px',
-    cursor: 'pointer',
-  });
-
-  form.appendChild(input);
-  form.appendChild(btn);
-  document.body.appendChild(form);
-
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const text = input.value.trim();
-    if (!text) return;
-    input.value = '';
-    hud.addLog('you', text);
-    runCommand(text);
-  });
-})();
-
 // --- boot status -------------------------------------------------------------
 if (!voice.supported) {
-  hud.setStatus('voice not supported in this browser — use the text box (Chrome recommended)');
+  hud.setStatus('voice not supported here — use the text box (Chrome recommended)');
 } else {
   hud.setStatus('ready — tap the mic or type a command');
 }
-hud.addLog('sys', 'Foundation online. Try: "raise your right arm", "wave", "sit down", "walk to the kitchen".');
+hud.addLog(
+  'sys',
+  'Online. Try: "raise your right arm", "wave", "sit down", "walk to the kitchen". Tap ? for more.'
+);
 
 // Expose a few handles for debugging in the console.
-window.slavex = { scene, apartment, character, poseEngine, voice, hud, THREE };
+window.slavex = { scene, apartment, characterManager, poseEngine, voice, hud, THREE, rig };
