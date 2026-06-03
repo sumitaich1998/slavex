@@ -51,6 +51,13 @@ const FORWARD_STEP = 2.5; // meters for a bare "walk" with no named/explicit des
 // --- collision / pathfinding -------------------------------------------------
 const BODY_R = BODY_RADIUS; // body modelled as a circle of this radius in XZ
 const NAV_CELL = 0.1; // A* grid resolution (meters)
+// Swept per-frame collision: sub-step size must be SMALLER than the thinnest wall
+// (0.12m) so a fast root/sequence tween can't skip across it in one frame.
+const COLLIDE_STEP = 0.05;
+// A single-frame root jump larger than this is treated as a teleport/placement
+// (resolve the destination only) rather than physical travel (sweep the path).
+// Human-scale motion never exceeds this per frame (walk ~0.07m, fast tween ~0.25m).
+const COLLIDE_SWEEP_MAX = 0.75;
 // How far (along the seat's facing) to stand before sitting / after standing, so
 // the body walks up to furniture and settles ONTO it rather than clipping through.
 const APPROACH_DIST = 0.55;
@@ -103,8 +110,16 @@ const IDLE_BLEND_TIME = 0.6;
 const LOOK_BLEND_TIME = 0.3;
 
 // --- state summary -----------------------------------------------------------
-const POSE_REPORT_DEG = 20; // joints further than this from rest are "posed"
-const POSE_REPORT_MAX = 8; // cap the reported list to stay compact
+// A joint axis within this many degrees of its REST value reads as "at rest" and
+// is OMITTED from the reported/serialized pose (keeps it compact; a fully neutral
+// body reports {} and atRest:true). Small enough to capture intentional poses,
+// big enough to ignore slerp/round-trip numerical noise.
+const POSE_REST_EPS_DEG = 2;
+// Cap the reported non-rest joints so the state stays bounded even for a complex
+// full-body pose (the most-deviated joints are kept first). A neutral body => {}.
+const POSE_REPORT_MAX = 24;
+// Cap the human-readable currentAction descriptor length (keeps the state small).
+const ACTION_DESC_MAX = 80;
 
 // --- furniture settle (sit-on / lie-on) --------------------------------------
 // STAND_HIP_Y mirrors rig.js Hips offset.y: the world height of the pelvis when
@@ -176,6 +191,19 @@ function lerpAngleDeg(a, b, t) {
 /** Shortest signed difference a->b in degrees, wrapped to (-180,180]. */
 function wrap180(deg) {
   return ((deg + 540) % 360) - 180;
+}
+
+/** Round to 1 decimal (compact-but-exact storage of an angle/coord). */
+const r1 = (n) => Math.round(n * 10) / 10;
+
+/** Largest per-axis wrapped difference (deg) between two euler triples. */
+function poseAxisDelta(cur, rest) {
+  let m = 0;
+  for (let i = 0; i < 3; i++) {
+    const d = Math.abs(wrap180((cur[i] || 0) - (rest[i] || 0)));
+    if (d > m) m = d;
+  }
+  return m;
 }
 
 /** Move `cur` toward `target` by at most `step` (no overshoot). */
@@ -261,34 +289,47 @@ function slerpEulerInto(a, b, t, out) {
 }
 
 export class PoseEngine {
-  constructor(character, locations) {
+  constructor(character, locations, opts = {}) {
     this.character = character;
     this.locations = locations || {};
 
     // --- collision + navigation model -------------------------------------
-    // Solid obstacles (walls with doorway gaps + furniture footprints) come from
-    // the apartment's nav model. The body is a circle (BODY_R) in XZ; an A* grid
-    // routes it between rooms THROUGH the doorways and a per-step resolver keeps
-    // it from ever entering a collider. If no collider data is available we fall
-    // back to a simple bounds clamp derived from the known locations.
-    this._colliders = Array.isArray(APT_COLLIDERS) ? APT_COLLIDERS : [];
+    // Solid obstacles (walls with doorway gaps + furniture footprints). When the
+    // apartment supplies them (opts.colliders) they are DERIVED FROM THE ACTUAL
+    // MESHES at runtime, so the colliders can never disagree with what is drawn;
+    // otherwise we fall back to the static nav model. The body is a circle
+    // (BODY_R) in XZ; an A* grid routes it between rooms THROUGH the doorways and
+    // a per-FRAME resolver keeps it from ever ENDING a frame inside a collider —
+    // no matter which motion source (path-follow, root tween, or sequence root)
+    // moved it. If no collider data is available we fall back to a bounds clamp.
+    const cols = Array.isArray(opts.colliders) ? opts.colliders : APT_COLLIDERS;
+    const bounds = opts.bounds || APT_BOUNDS;
+    this._colliders = Array.isArray(cols) ? cols : [];
     this._walls = this._colliders.filter((c) => c.type === 'wall');
     this._furniture = this._colliders.filter((c) => c.type !== 'wall');
+    // The same obstacles, ordered furniture-FIRST / walls-LAST. The per-frame
+    // resolver settles the LAST collider last, so WALLS win: furniture can never
+    // shove the body THROUGH a wall.
+    this._collidersWallsLast = [...this._furniture, ...this._walls];
     // True while the body is walking OUT of a piece of furniture it was resting on
     // (e.g. just stood up from a chair): until it clears that footprint we only
     // hard-resolve against WALLS, so it slides out smoothly instead of popping.
     this._exitingFurniture = false;
+    // True while a deliberate settle (sit/lie) is moving the body ONTO a piece of
+    // furniture: furniture is non-solid for that move (walls stay hard) so the
+    // body can reach the seat/mattress instead of being blocked at its edge.
+    this._settling = false;
     this._nav =
-      this._colliders.length && APT_BOUNDS
-        ? new NavGrid(this._colliders, APT_BOUNDS, { cellSize: NAV_CELL, radius: BODY_R })
+      this._colliders.length && bounds
+        ? new NavGrid(this._colliders, bounds, { cellSize: NAV_CELL, radius: BODY_R })
         : null;
     // Hard floor limits (shrunk by the body radius) used as a final clamp.
-    this._bounds = APT_BOUNDS
+    this._bounds = bounds
       ? {
-          minX: APT_BOUNDS.minX + BODY_R,
-          maxX: APT_BOUNDS.maxX - BODY_R,
-          minZ: APT_BOUNDS.minZ + BODY_R,
-          maxZ: APT_BOUNDS.maxZ - BODY_R,
+          minX: bounds.minX + BODY_R,
+          maxX: bounds.maxX - BODY_R,
+          minZ: bounds.minZ + BODY_R,
+          maxZ: bounds.maxZ - BODY_R,
         }
       : computeBounds(this.locations);
 
@@ -304,6 +345,15 @@ export class PoseEngine {
     // rotation about X used ONLY to lay the body flat for lying down; it stays 0
     // for standing/sitting/walking.
     this.root = { x: 0, y: 0, z: 0, faceDeg: 0, pitchDeg: 0 };
+    // Anti-tunnel bookkeeping for the per-frame constraint. `_prev*` is the body's
+    // last COMMITTED (collision-resolved) XZ; `_prevDesired*` is the motion
+    // source's last RAW target XZ. The constraint advances the committed position
+    // by the INTENDED per-frame delta (raw-now minus raw-prev) and sweeps it, so a
+    // tween that is blocked by a wall can't "run away" and tunnel/teleport through.
+    this._prevX = 0;
+    this._prevZ = 0;
+    this._prevDesiredX = 0;
+    this._prevDesiredZ = 0;
     this._startRoot = { ...this.root };
     this._targetRoot = { ...this.root };
     this._rootDuration = 0;
@@ -337,6 +387,11 @@ export class PoseEngine {
     this._seq = null;
 
     this._lastSay = '';
+    // Short memory of WHAT IT'S DOING for the brain's state summary: a descriptor
+    // of the last applied action ("posing", "walking to kitchen", a `say`, …) and
+    // the last named move target (so a walk reports "walking to <place>").
+    this._currentAction = '';
+    this._lastMoveTarget = null;
 
     // Push the initial rest pose to the rig.
     this._composeAndWrite();
@@ -354,10 +409,23 @@ export class PoseEngine {
 
       const duration = action.durationMs || DEFAULT_DURATION_MS;
 
+      // Posture at the START of this command. Used to keep the per-frame collision
+      // constraint from shoving the body off a seat/bed when it stands up IN PLACE
+      // (without walking) — we treat that rise as "exiting furniture".
+      const wasSeated = (this.root.y || 0) <= SIT_Y_THRESH;
+      const wasLying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
+
       // If we're walking to a sit/lie anchor, the seated/lying pose + body height
       // must be applied ON ARRIVAL, not in place — applying them in place is what
       // made the character pose seated at standing height ("sit in the air").
       const settle = action.moveTo ? this._furnitureSettle(action.moveTo, action.pose) : null;
+
+      // STATE MEMORY: remember a short descriptor of what we're now doing so the
+      // brain can reason about "do that again" / continue from here. getStateSummary
+      // overlays the LIVE posture (sitting/lying/walking) on top of this descriptor.
+      this._lastMoveTarget =
+        action.moveTo && typeof action.moveTo.target === 'string' ? action.moveTo.target : null;
+      this._currentAction = this._describeAction(action, !!settle);
 
       // A sequence takes over pose control while it plays.
       if (action.sequence) {
@@ -381,10 +449,11 @@ export class PoseEngine {
       // arrival transform/pose; a bare root (no moveTo) still tweens in place.
       this._arrival = null;
       this._pendingMove = null; // a fresh command cancels any deferred move
+      this._settling = false; // ...and cancels any in-progress furniture settle
       if (action.moveTo) {
         // Build the ON-ARRIVAL transform/pose (settle onto furniture, or carry an
         // explicit root through to the destination) up front.
-        const ar = { duration: SETTLE_MS };
+        const ar = { duration: SETTLE_MS, settle: !!settle };
         if (settle) {
           ar.root = { ...settle.root };
           // Engine settle pose wins for correctness; let the brain add extras.
@@ -426,6 +495,16 @@ export class PoseEngine {
         this._targetRoot = target;
         this._rootDuration = duration;
         this._rootElapsed = 0;
+        // Standing up IN PLACE (not walking) from a seat/bed: keep furniture
+        // non-solid until the body later steps clear, so the rising body is never
+        // shoved sideways out of the furniture it rested on (walls stay hard).
+        const standingUp =
+          (wasSeated || wasLying) &&
+          (target.y || 0) > SIT_Y_THRESH &&
+          Math.abs(target.pitchDeg || 0) <= POSTURE_LIE_DEG;
+        if (standingUp && !this._clearOfFurniture(target.x, target.z)) {
+          this._exitingFurniture = true;
+        }
       }
 
       // lookAt: store the world-space target; aiming is applied as an additive
@@ -627,6 +706,11 @@ export class PoseEngine {
     this._walking = false;
     this._walkPath = null;
     this._walkIndex = 0;
+    // Rising from a seat/bed (the body is inside that footprint). Treat it as
+    // exiting furniture so the per-frame constraint won't shove it while it rises;
+    // the deferred walk then carries it out and re-arms furniture once clear.
+    this._settling = false;
+    this._exitingFurniture = !this._clearOfFurniture(this.root.x, this.root.z);
 
     this._startRoot = { ...this.root };
     this._targetRoot = { ...this.root, y: 0, pitchDeg: 0 }; // x/z unchanged: no slide
@@ -761,6 +845,13 @@ export class PoseEngine {
       this._updatePose(dtMs);
       this._updateSequence(dtMs);
       this._updateRoot(dt, dtMs);
+      // GLOBAL per-frame safety net: AFTER every motion source has set the root
+      // (path-follow, root tween, OR sequence root), clamp the FINAL position out
+      // of every collider and back onto the walkable floor. This is what
+      // guarantees the body can never END a frame inside a wall/object — no matter
+      // how it tried to move (this is the fix for root/sequence translations that
+      // previously bypassed the locomotion-only collision check).
+      this._constrainRoot();
       this._updateBlends(dt);
 
       this._composeAndWrite();
@@ -889,6 +980,12 @@ export class PoseEngine {
 
     // ---- root tween (root command, sequence frames[].root, arrival settle) ----
     if (this._rootElapsed >= this._rootDuration) {
+      // Tween finished: hold the DESIRED at the target every frame. Refreshing it
+      // (rather than leaving the last committed value) keeps the per-frame
+      // constraint's "intended motion" at zero — otherwise a target the body was
+      // BLOCKED from reaching would be re-read as new intent and slowly drift it.
+      this.root.x = this._targetRoot.x;
+      this.root.z = this._targetRoot.z;
       this._maybeStartPending();
       return;
     }
@@ -900,8 +997,93 @@ export class PoseEngine {
     this.root.z = lerp(this._startRoot.z, this._targetRoot.z, e);
     this.root.faceDeg = lerpAngleDeg(this._startRoot.faceDeg, this._targetRoot.faceDeg, e);
     this.root.pitchDeg = lerpAngleDeg(this._startRoot.pitchDeg || 0, this._targetRoot.pitchDeg || 0, e);
-    // When a stand-up transition finishes, kick off the deferred walk.
-    if (this._rootElapsed >= this._rootDuration) this._maybeStartPending();
+    // When a root tween finishes: an in-progress settle is now resting (seated /
+    // lying keeps furniture non-solid from here), and any deferred walk starts.
+    if (this._rootElapsed >= this._rootDuration) {
+      this._settling = false;
+      this._maybeStartPending();
+    }
+  }
+
+  /**
+   * GLOBAL per-frame collision constraint. Pushes the body's root OUT of every
+   * solid it overlaps and back onto the walkable floor, so a frame can never END
+   * with the body inside a wall/object — regardless of which motion source moved
+   * it (path-follow, a root tween, or a sequence's per-frame root deltas).
+   *
+   * WALLS are ALWAYS solid and are resolved LAST (furniture can never push the
+   * body through a wall). FURNITURE is solid too, EXCEPT while the body is
+   * deliberately settling onto, resting on (seated / lying), or sliding out of a
+   * piece — then only walls are enforced, so sit/lie place the body correctly and
+   * are never shoved off. Stable: resolveCollision is idempotent on an already
+   * clear position, so this adds no jitter on top of the locomotion resolver.
+   */
+  _constrainRoot() {
+    const seated = (this.root.y || 0) <= SIT_Y_THRESH;
+    const lying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
+    const furnitureSoft = this._settling || this._exitingFurniture || seated || lying;
+    const cols = furnitureSoft ? this._walls : this._collidersWallsLast;
+
+    // INTENDED motion this frame = how far the motion source advanced its RAW
+    // target (small for a tween/walk, one big jump for a teleport/placement).
+    // Apply it to the body's ACTUAL committed position so a blocked tween stays put
+    // instead of letting its runaway target tunnel/teleport the body past a wall.
+    const desX = this.root.x;
+    const desZ = this.root.z;
+    const intDx = desX - this._prevDesiredX;
+    const intDz = desZ - this._prevDesiredZ;
+    this._prevDesiredX = desX;
+    this._prevDesiredZ = desZ;
+
+    let x = this._prevX + intDx;
+    let z = this._prevZ + intDz;
+    if (cols.length) {
+      const dist = Math.hypot(intDx, intDz);
+      if (dist > COLLIDE_SWEEP_MAX) {
+        // A single-frame jump this large is a teleport / placement (not physical
+        // travel): resolve the DESTINATION so it lands clear, without sweeping a
+        // path that would wrongly snag on an intervening wall.
+        const r = resolveCollision(desX, desZ, cols, BODY_R);
+        x = r.x;
+        z = r.z;
+      } else if (dist > COLLIDE_STEP) {
+        // SWEEP from the committed position by the intended delta, in sub-steps
+        // smaller than the thinnest wall, resolving (and CARRYING FORWARD) each
+        // one — so a fast tween can never skip across a thin wall or pop out the
+        // far side of an object. Sliding is preserved (resolveCollision removes
+        // only the penetrating component).
+        const n = Math.ceil(dist / COLLIDE_STEP);
+        const ux = intDx / n;
+        const uz = intDz / n;
+        let cx = this._prevX;
+        let cz = this._prevZ;
+        for (let i = 0; i < n; i++) {
+          const r = resolveCollision(cx + ux, cz + uz, cols, BODY_R);
+          cx = r.x;
+          cz = r.z;
+        }
+        x = cx;
+        z = cz;
+      } else {
+        const r = resolveCollision(x, z, cols, BODY_R);
+        x = r.x;
+        z = r.z;
+      }
+    }
+
+    const b = this._bounds;
+    x = clamp(x, b.minX, b.maxX);
+    z = clamp(z, b.minZ, b.maxZ);
+    this.root.x = x;
+    this.root.z = z;
+    this._prevX = x;
+    this._prevZ = z;
+
+    // Once the body is clear of every furniture footprint, re-arm furniture
+    // collision (mirrors the walk-path exit handling, for non-walking motion).
+    if (this._exitingFurniture && this._clearOfFurniture(x, z)) {
+      this._exitingFurniture = false;
+    }
   }
 
   /**
@@ -918,6 +1100,11 @@ export class PoseEngine {
 
     const arr = this._arrival;
     this._arrival = null;
+
+    // A furniture settle (sit/lie) is allowed to move ONTO the piece: flag it so
+    // the per-frame constraint treats furniture as non-solid (walls stay hard)
+    // until the settle tween finishes and the body is resting on it.
+    this._settling = !!(arr && arr.settle);
 
     if (arr && (arr.root || arr.pose)) {
       if (arr.pose) {
@@ -1123,6 +1310,14 @@ export class PoseEngine {
   // ---------------------------------------------------------------------------
   // state summary (sent to the brain each command) — keep it COMPACT
   // ---------------------------------------------------------------------------
+  /**
+   * Compact CURRENT-STATE memory for the brain. Besides where/how the body is, it
+   * now reports the EXACT current angles of every non-rest joint ("pose"), what it
+   * is doing ("currentAction"), and whether it's neutral ("atRest") — so the brain
+   * can build precise RELATIVE / INCREMENTAL / "other side" edits ON TOP of the
+   * real state instead of guessing. Stays bounded: rest joints are omitted and the
+   * non-rest list is capped (a neutral body reports pose:{}, atRest:true).
+   */
   getStateSummary() {
     const r2 = (n) => Math.round(n * 100) / 100;
     let posture = 'standing';
@@ -1140,10 +1335,26 @@ export class PoseEngine {
       else if (l.kind === 'lie') beds.push(name);
     }
 
+    // CURRENT POSE: every joint meaningfully off its REST value, with its ACTUAL
+    // current angle (deg, rounded). This is the body's working memory — it lets the
+    // brain do "raise it higher" (bump the reported angle), "the other arm" (mirror
+    // to the opposite-side joint), "undo" (revert toward rest), etc. Capped so even
+    // a busy full-body pose stays small; a neutral body reports {} (atRest).
+    const nonRest = this._nonRestJoints();
+    const pose = {};
+    for (let i = 0; i < nonRest.length && i < POSE_REPORT_MAX; i++) {
+      const [name, cur] = nonRest[i];
+      pose[name] = [Math.round(cur[0]), Math.round(cur[1]), Math.round(cur[2])];
+    }
+    const atRest = nonRest.length === 0;
+
     const summary = {
       position: { x: r2(this.root.x), z: r2(this.root.z) },
       faceDeg: Math.round(this.root.faceDeg),
       posture,
+      pose,
+      atRest,
+      currentAction: this._describeCurrentAction(posture, atRest),
       lastSay: this._lastSay || undefined,
       locations: Object.keys(this.locations),
     };
@@ -1157,25 +1368,197 @@ export class PoseEngine {
     if (seats.length) summary.seats = seats;
     if (beds.length) summary.beds = beds;
 
-    // A short hint of which joints are currently far from rest helps the brain
-    // reason about relative commands ("lower it a bit"). Names only; capped.
-    const posed = [];
+    return summary;
+  }
+
+  /**
+   * The non-rest joints as [name, currentTriple, maxAxisDelta], sorted MOST
+   * deviated first. Shared by getStateSummary (rounded + capped) and serialize
+   * (exact, uncapped) so both agree on what "non-rest" means.
+   */
+  _nonRestJoints() {
+    const out = [];
     for (const name in this.currentPose) {
       const rest = REST_POSE[name];
       if (!rest) continue;
       const cur = this.currentPose[name];
-      let m = 0;
-      for (let i = 0; i < 3; i++) {
-        const d = Math.abs(wrap180(cur[i] - rest[i]));
-        if (d > m) m = d;
-      }
-      if (m >= POSE_REPORT_DEG) posed.push([name, m]);
+      const m = poseAxisDelta(cur, rest);
+      if (m >= POSE_REST_EPS_DEG) out.push([name, cur, m]);
     }
-    if (posed.length) {
-      posed.sort((a, b) => b[1] - a[1]);
-      summary.posedJoints = posed.slice(0, POSE_REPORT_MAX).map((p) => p[0]);
-    }
+    out.sort((a, b) => b[2] - a[2]);
+    return out;
+  }
 
-    return summary;
+  /** Short descriptor of an action's INTENT (the body's currentAction memory). */
+  _describeAction(action, isSettle) {
+    let desc = '';
+    if (action.moveTo) {
+      const tgt = typeof action.moveTo.target === 'string' ? action.moveTo.target : null;
+      if (tgt) desc = `${isSettle ? 'going to' : 'walking to'} ${tgt}`;
+      else desc = 'walking';
+    } else if (action.sequence) {
+      desc = action.say || 'animating';
+    } else if (action.pose) {
+      desc = action.say || 'posing';
+    } else if (action.root) {
+      desc = action.say || 'moving';
+    } else if (action.lookAt) {
+      desc = action.say || 'looking';
+    } else {
+      desc = action.say || '';
+    }
+    return String(desc || '').slice(0, ACTION_DESC_MAX);
+  }
+
+  /**
+   * What the body is doing NOW: the LIVE posture wins for walk/sit/lie (so it can
+   * never be stale), otherwise fall back to the last action descriptor (a `say` or
+   * "posing") or a rest note. Always a short string.
+   */
+  _describeCurrentAction(posture, atRest) {
+    if (posture === 'walking') {
+      return this._lastMoveTarget ? `walking to ${this._lastMoveTarget}` : 'walking';
+    }
+    if (posture === 'sitting') {
+      const s = this._nearestFurnitureName('sit');
+      return s ? `sitting on ${s}` : 'sitting';
+    }
+    if (posture === 'lying') {
+      const b = this._nearestFurnitureName('lie');
+      return b ? `lying on ${b}` : 'lying down';
+    }
+    const last = this._currentAction || this._lastSay || '';
+    // Standing: a stale move verb (we have since arrived) reads better as a rest note.
+    if (atRest && (!last || /^(walking|going|moving)\b/i.test(last))) return 'standing at rest';
+    return (last || 'standing').slice(0, ACTION_DESC_MAX);
+  }
+
+  /** Name of the nearest sit/lie anchor within `maxDist` of the body, or null. */
+  _nearestFurnitureName(kind, maxDist = 0.7) {
+    let best = null;
+    let bestD = maxDist * maxDist;
+    for (const name of Object.keys(this.locations)) {
+      const l = this.locations[name];
+      if (!l || l.kind !== kind) continue;
+      const dx = (l.x || 0) - this.root.x;
+      const dz = (l.z || 0) - this.root.z;
+      const d = dx * dx + dz * dz;
+      if (d <= bestD) {
+        bestD = d;
+        best = name;
+      }
+    }
+    return best;
+  }
+
+  // ---------------------------------------------------------------------------
+  // serialize / restore — lightweight persistence (localStorage round-trip)
+  // ---------------------------------------------------------------------------
+  /**
+   * Compact, exact snapshot for persistence: the NON-REST joints (rest joints are
+   * implied), the root transform, and a posture label. Pairs with restore() so a
+   * page reload resumes exactly where the body was. NOT for the brain prompt — it
+   * is allowed to be a bit larger (it lives in localStorage, not the prompt).
+   */
+  serialize() {
+    const pose = {};
+    for (const [name, cur] of this._nonRestJoints()) {
+      pose[name] = [r1(cur[0]), r1(cur[1]), r1(cur[2])];
+    }
+    let posture = 'standing';
+    if (Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG) posture = 'lying';
+    else if (this.root.y <= -0.15) posture = 'sitting';
+    return {
+      pose,
+      root: {
+        x: r1(this.root.x),
+        y: r1(this.root.y),
+        z: r1(this.root.z),
+        faceDeg: Math.round(this.root.faceDeg),
+        pitchDeg: Math.round(this.root.pitchDeg || 0),
+      },
+      posture,
+    };
+  }
+
+  /**
+   * Instantly restore a serialized snapshot (no animation). Rebuilds the base pose
+   * from REST + the saved non-rest joints, places the root, and CANCELS any
+   * in-flight motion/sequence — WITHOUT disturbing the collision / posture systems:
+   * the anti-tunnel bookkeeping is re-synced to the restored spot so the very next
+   * frame's per-frame constraint sees zero intended motion (no teleport/sweep), and
+   * a restored seat/bed posture is left resting (furniture stays soft while seated/
+   * lying). Permissive about input; never throws. Returns true on success.
+   */
+  restore(state) {
+    try {
+      if (!state || typeof state !== 'object') return false;
+      const fin = (v) => typeof v === 'number' && Number.isFinite(v);
+
+      // 1) Base pose: start from REST, overlay only the saved non-rest joints.
+      const pose = clonePose(REST_POSE);
+      const sp = state.pose;
+      if (sp && typeof sp === 'object') {
+        for (const name of Object.keys(sp)) {
+          if (!REST_POSE[name]) continue; // ignore unknown joints
+          const a = sp[name];
+          if (Array.isArray(a) && fin(a[0]) && fin(a[1]) && fin(a[2])) {
+            pose[name] = [a[0], a[1], a[2]];
+          }
+        }
+      }
+      this.currentPose = pose;
+      this.targetPose = clonePose(pose);
+      this._startPose = clonePose(pose);
+      this._poseDuration = 0;
+      this._poseElapsed = 0;
+
+      // 2) Root transform (default to upright/grounded for any missing field).
+      const rt = state.root || {};
+      this.root.x = fin(rt.x) ? rt.x : this.root.x;
+      this.root.y = fin(rt.y) ? rt.y : 0;
+      this.root.z = fin(rt.z) ? rt.z : this.root.z;
+      this.root.faceDeg = fin(rt.faceDeg) ? rt.faceDeg : this.root.faceDeg;
+      this.root.pitchDeg = fin(rt.pitchDeg) ? rt.pitchDeg : 0;
+
+      // 3) Cancel any in-flight motion so nothing fights the restore; hold the
+      //    root tween at the restored transform.
+      this._seq = null;
+      this._walking = false;
+      this._walkPath = null;
+      this._walkTarget = null;
+      this._walkIndex = 0;
+      this._pendingMove = null;
+      this._arrival = null;
+      this._lookAt = null;
+      this._startRoot = { ...this.root };
+      this._targetRoot = { ...this.root };
+      this._rootDuration = 0;
+      this._rootElapsed = 0;
+
+      // 4) Collision/posture flags + anti-tunnel sync. A restored seat/bed pose is
+      //    left resting (the per-frame constraint already treats furniture as soft
+      //    while seated/lying); a restored standing pose that happens to overlap a
+      //    furniture footprint is allowed to ease out (walls stay hard). Syncing
+      //    _prev*/_prevDesired* to the restored spot makes the next frame's
+      //    intended motion zero, so the constraint never teleports/sweeps the body.
+      const seated = (this.root.y || 0) <= SIT_Y_THRESH;
+      const lying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
+      this._settling = false;
+      this._exitingFurniture =
+        !(seated || lying) && !this._clearOfFurniture(this.root.x, this.root.z);
+      this._prevX = this.root.x;
+      this._prevZ = this.root.z;
+      this._prevDesiredX = this.root.x;
+      this._prevDesiredZ = this.root.z;
+
+      // 5) Push the restored pose + root to the rig immediately.
+      this._composeAndWrite();
+      this._writeRoot();
+      return true;
+    } catch {
+      // restore() must never throw.
+      return false;
+    }
   }
 }

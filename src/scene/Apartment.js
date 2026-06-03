@@ -31,6 +31,12 @@ import { LAYOUT, colliders as NAV_COLLIDERS, walkableBounds as NAV_BOUNDS, doorw
 
 const DEG = Math.PI / 180;
 
+// A tagged mesh whose world-space BOTTOM sits at/above this height is "overhead"
+// (e.g. a doorway lintel or an upper cabinet) and does NOT become a floor-level
+// obstacle — so deriving colliders from meshes never accidentally closes a
+// doorway you can walk under.
+const COLLIDER_OVERHEAD_Y = 2.0;
+
 // Single source of truth for the shell. Walls + furniture + locations all read
 // from these so nothing drifts out of alignment. The SAME constants drive the
 // collision / navigation model in nav.js (which derives `colliders`, doorways,
@@ -51,14 +57,31 @@ export class Apartment {
 
     this.lib = new MaterialLibrary();
 
-    // Navigation + collision model (same constants that build the shell below).
-    // Exposed on the instance so the engine / tools can read it without importing.
+    // Navigation + collision model. Walls + bounds + doorways + rooms come from
+    // the shared LAYOUT (nav.js builds them from the SAME constants that draw the
+    // shell, so wall colliders can never drift from the visible walls). Furniture
+    // colliders are DERIVED FROM THE ACTUAL MESHES after the build (see
+    // `_deriveColliders`), so every solid you can see is solid to the body and
+    // nothing is missed. `this.colliders` is the authoritative set the PoseEngine
+    // and tools read. Until the build runs we expose the static nav set so the
+    // contract (`apartment.colliders`) is always populated.
     this.colliders = NAV_COLLIDERS;
     this.walkableBounds = NAV_BOUNDS;
     this.doorways = NAV_DOORWAYS;
     this.rooms = NAV_ROOMS;
 
     this._build();
+
+    // Replace the collider set with one whose furniture footprints are measured
+    // off the meshes just built (walls stay LAYOUT-derived so doorway gaps and the
+    // solid perimeter are preserved exactly). Falls back to the static set on any
+    // error so the apartment is never left without collision.
+    try {
+      this.colliders = this._deriveColliders();
+    } catch (err) {
+      console.warn('[Apartment] collider derivation failed; using static nav set', err);
+      this.colliders = NAV_COLLIDERS;
+    }
 
     // Real navigation targets that match the furniture placed below. Every entry
     // is `{ x, z, faceDeg, kind?, seatHeight?, lieHeight? }` in WORLD meters.
@@ -121,13 +144,14 @@ export class Apartment {
     return g;
   }
 
-  /** Add a box mesh in WORLD coords. opts: {cast, recv, ry} */
+  /** Add a box mesh in WORLD coords. opts: {cast, recv, ry, col} */
   _box(parent, x, y, z, w, h, d, mat, opts = {}) {
     const m = new THREE.Mesh(this.lib.box(w, h, d), mat);
     m.position.set(x, y, z);
     if (opts.ry) m.rotation.y = opts.ry;
     m.castShadow = opts.cast !== false;
     m.receiveShadow = opts.recv !== false;
+    if (opts.col) m.userData.col = opts.col;
     parent.add(m);
     return m;
   }
@@ -138,6 +162,7 @@ export class Apartment {
     if (opts.ry) m.rotation.y = opts.ry;
     m.castShadow = opts.cast !== false;
     m.receiveShadow = opts.recv !== false;
+    if (opts.col) m.userData.col = opts.col;
     parent.add(m);
     return m;
   }
@@ -149,6 +174,7 @@ export class Apartment {
     if (opts.rx) m.rotation.x = opts.rx;
     m.castShadow = opts.cast !== false;
     m.receiveShadow = opts.recv !== false;
+    if (opts.col) m.userData.col = opts.col;
     parent.add(m);
     return m;
   }
@@ -164,6 +190,45 @@ export class Apartment {
     this._buildDining();
     this._buildBedroom();
     this._buildBathroom();
+  }
+
+  /**
+   * Build the collision set from the live scene: LAYOUT-derived WALLS (kept from
+   * nav.js so the solid perimeter + doorway gaps are exact) plus FURNITURE
+   * footprints computed as the world-space XZ AABB of every mesh/group tagged with
+   * `userData.col`. Meshes whose footprint exists only ABOVE head height
+   * (lintels, upper cabinets) are skipped so they can't close a walkway. Meshes
+   * sharing a `col` name merge into one piece footprint.
+   * @returns {Array<{minX,maxX,minZ,maxZ,type,name}>}
+   */
+  _deriveColliders() {
+    this.object3D.updateMatrixWorld(true);
+    const walls = NAV_COLLIDERS.filter((c) => c.type === 'wall');
+
+    const groups = new Map(); // col name -> accumulating XZ AABB
+    const box = new THREE.Box3();
+    this.object3D.traverse((o) => {
+      const name = o.userData && o.userData.col;
+      if (!name) return;
+      box.setFromObject(o);
+      if (!Number.isFinite(box.min.x) || !Number.isFinite(box.max.x)) return;
+      if (box.min.y >= COLLIDER_OVERHEAD_Y) return; // overhead-only: not a floor obstacle
+      let g = groups.get(name);
+      if (!g) {
+        g = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+        groups.set(name, g);
+      }
+      g.minX = Math.min(g.minX, box.min.x);
+      g.maxX = Math.max(g.maxX, box.max.x);
+      g.minZ = Math.min(g.minZ, box.min.z);
+      g.maxZ = Math.max(g.maxZ, box.max.z);
+    });
+
+    const furniture = [];
+    for (const [name, g] of groups) {
+      furniture.push({ minX: g.minX, maxX: g.maxX, minZ: g.minZ, maxZ: g.maxZ, type: 'furniture', name });
+    }
+    return [...walls, ...furniture];
   }
 
   // -- floor (wood everywhere, tile overlay in kitchen + bath) ----------------
@@ -427,10 +492,10 @@ export class Apartment {
     const fab = lib.fabric(0x6b7785);
     const cx = -0.55;
     const cz = 2.4;
-    this._rbox(g, cx, 0.22, cz, 0.95, 0.28, 2.5, fab, 0.06); // base
-    this._rbox(g, cx + 0.42, 0.62, cz, 0.16, 0.62, 2.5, fab, 0.06); // backrest (+X side)
-    this._rbox(g, cx - 0.42, 0.5, cz + 1.2, 0.95, 0.5, 0.16, fab, 0.06); // arm
-    this._rbox(g, cx - 0.42, 0.5, cz - 1.2, 0.95, 0.5, 0.16, fab, 0.06); // arm
+    this._rbox(g, cx, 0.22, cz, 0.95, 0.28, 2.5, fab, 0.06, { col: 'sofa' }); // base
+    this._rbox(g, cx + 0.42, 0.62, cz, 0.16, 0.62, 2.5, fab, 0.06, { col: 'sofa' }); // backrest (+X side)
+    this._rbox(g, cx - 0.42, 0.5, cz + 1.2, 0.95, 0.5, 0.16, fab, 0.06, { col: 'sofa' }); // arm
+    this._rbox(g, cx - 0.42, 0.5, cz - 1.2, 0.95, 0.5, 0.16, fab, 0.06, { col: 'sofa' }); // arm
     // seat + back cushions
     const cu = lib.fabric(0x7d8a98);
     for (let i = -1; i <= 1; i++) {
@@ -443,9 +508,9 @@ export class Apartment {
 
     // Coffee table (wood top + legs).
     const woodT = lib.wood(0x7a5436, 0.4);
-    this._rbox(g, -2.6, 0.42, 2.4, 1.0, 0.06, 0.6, woodT, 0.02);
+    this._rbox(g, -2.6, 0.42, 2.4, 1.0, 0.06, 0.6, woodT, 0.02, { col: 'coffeeTable' });
     for (const sx of [-0.42, 0.42]) {
-      for (const sz of [-0.24, 0.24]) this._box(g, -2.6 + sx, 0.21, 2.4 + sz, 0.06, 0.42, 0.06, woodT);
+      for (const sz of [-0.24, 0.24]) this._box(g, -2.6 + sx, 0.21, 2.4 + sz, 0.06, 0.42, 0.06, woodT, { col: 'coffeeTable' });
     }
     // decor on the coffee table.
     this._cyl(g, -2.85, 0.5, 2.4, 0.05, 0.06, 0.1, lib.ceramic(0xd9d2c4));
@@ -453,7 +518,7 @@ export class Apartment {
 
     // TV media console against the feature wall (x=minX).
     const consoleMat = lib.wood(0x33373d, 0.4);
-    this._rbox(g, -5.7, 0.26, 2.4, 0.42, 0.42, 2.2, consoleMat, 0.02);
+    this._rbox(g, -5.7, 0.26, 2.4, 0.42, 0.42, 2.2, consoleMat, 0.02, { col: 'tvConsole' });
     // TV (frame + emissive screen).
     this._box(g, -5.86, 1.5, 2.4, 0.06, 0.92, 1.62, lib.wood(0x111317, 0.4), { cast: false });
     const screen = new THREE.Mesh(lib.plane(1.5, 0.82), lib.emissive(0x3a5f8a, 1.2));
@@ -470,11 +535,11 @@ export class Apartment {
     this._accentLight(g, -5.4, 1.6, 3.85, 0xffd9a0, 6, 5);
 
     // Tall bookshelf on the front wall (left of windows).
-    this._buildBookshelf(g, -4.4, 4.18, 1.5, 2.0);
+    this._buildBookshelf(g, -4.4, 4.18, 1.5, 2.0, 'bookshelf');
 
-    // Plants.
-    this._buildPlant(g, -5.55, 0.7, 0.55);
-    this._buildPlant(g, 0.25, 3.95, 0.5);
+    // Plants (free-standing on the floor -> real obstacles).
+    this._buildPlant(g, -5.55, 0.7, 0.55, 0, 'plantLiving');
+    this._buildPlant(g, 0.25, 3.95, 0.5, 0, 'plantCorner');
 
     // Floor cushion / pouf accent.
     this._cyl(g, -3.4, 0.2, 3.2, 0.3, 0.3, 0.4, lib.fabric(0xc98f5a), { seg: 20 });
@@ -488,17 +553,17 @@ export class Apartment {
     }
   }
 
-  _buildBookshelf(parent, x, z, width, height) {
+  _buildBookshelf(parent, x, z, width, height, col) {
     const lib = this.lib;
     const frame = lib.wood(0x5a4233, 0.5);
     const depth = 0.32;
     const inward = -1; // front wall -> interior is -Z
     const zc = z + inward * (depth / 2);
-    // outer case
+    // outer case (side + base panels carry the collider footprint)
     this._box(parent, x, height / 2, zc, width, 0.05, depth, frame, { cast: false });
-    this._box(parent, x, 0.02, zc, width, 0.04, depth, frame);
-    this._box(parent, x - width / 2, height / 2, zc, 0.05, height, depth, frame);
-    this._box(parent, x + width / 2, height / 2, zc, 0.05, height, depth, frame);
+    this._box(parent, x, 0.02, zc, width, 0.04, depth, frame, { col });
+    this._box(parent, x - width / 2, height / 2, zc, 0.05, height, depth, frame, { col });
+    this._box(parent, x + width / 2, height / 2, zc, 0.05, height, depth, frame, { col });
     // shelves
     const shelves = 4;
     for (let i = 1; i < shelves; i++) {
@@ -561,12 +626,12 @@ export class Apartment {
     parent.add(im);
   }
 
-  _buildPlant(parent, x, z, scale = 0.5, baseY = 0) {
+  _buildPlant(parent, x, z, scale = 0.5, baseY = 0, col) {
     const lib = this.lib;
     const potH = 0.34 * scale * 2;
-    this._cyl(parent, x, baseY + potH / 2, z, 0.16 * scale * 1.6, 0.12 * scale * 1.6, potH, lib.ceramic(0xcabfa8, 0.5));
+    this._cyl(parent, x, baseY + potH / 2, z, 0.16 * scale * 1.6, 0.12 * scale * 1.6, potH, lib.ceramic(0xcabfa8, 0.5), { col });
     // soil
-    this._cyl(parent, x, baseY + potH - 0.01, z, 0.15 * scale * 1.6, 0.15 * scale * 1.6, 0.03, lib.paint(0x2a2018, 1.0));
+    this._cyl(parent, x, baseY + potH - 0.01, z, 0.15 * scale * 1.6, 0.15 * scale * 1.6, 0.03, lib.paint(0x2a2018, 1.0), { col });
     // foliage: a few stylized leaf blades
     const leaf = lib.leaf(0x3f7d3a);
     const blades = 7;
@@ -603,8 +668,8 @@ export class Apartment {
     const runMaxX = L.bathDivX - 0.1;
 
     // base cabinets run (one box) + counter slab on top.
-    this._box(g, (runMinX + runMaxX) / 2, 0.45, cCenterZ, runMaxX - runMinX, 0.86, cDepth, cabinet);
-    this._box(g, (runMinX + runMaxX) / 2, counterY + 0.02, cCenterZ, runMaxX - runMinX + 0.04, 0.05, cDepth + 0.04, counterMat);
+    this._box(g, (runMinX + runMaxX) / 2, 0.45, cCenterZ, runMaxX - runMinX, 0.86, cDepth, cabinet, { col: 'kitchenCounter' });
+    this._box(g, (runMinX + runMaxX) / 2, counterY + 0.02, cCenterZ, runMaxX - runMinX + 0.04, 0.05, cDepth + 0.04, counterMat, { col: 'kitchenCounter' });
     // toe kick
     this._box(g, (runMinX + runMaxX) / 2, 0.04, cFront - 0.05, runMaxX - runMinX, 0.08, 0.05, lib.paint(0x22282e, 0.9), { cast: false });
 
@@ -627,14 +692,14 @@ export class Apartment {
 
     // Fridge (tall, stainless) at the left end.
     const steel = lib.metal(0xc5c9ce, 0.3, 0.85);
-    this._rbox(g, -0.55, 0.93, cCenterZ + 0.02, 0.74, 1.84, 0.66, steel, 0.03);
+    this._rbox(g, -0.55, 0.93, cCenterZ + 0.02, 0.74, 1.84, 0.66, steel, 0.03, { col: 'kitchenCounter' });
     this._box(g, -0.55, 1.45, cFront - 0.02, 0.02, 0.02, 0.4, lib.chrome()); // top handle
     this._box(g, -0.55, 0.7, cFront - 0.02, 0.02, 0.02, 0.4, lib.chrome()); // bottom handle
     this._box(g, -0.55, 1.0, cFront - 0.005, 0.7, 0.02, 0.02, lib.paint(0x9aa0a6, 0.4), { cast: false }); // divider seam
 
     // Stove / oven with cooktop.
     const black = lib.paint(0x1a1c20, 0.4);
-    this._box(g, 0.7, 0.45, cCenterZ, 0.74, 0.86, cDepth - 0.02, black);
+    this._box(g, 0.7, 0.45, cCenterZ, 0.74, 0.86, cDepth - 0.02, black, { col: 'kitchenCounter' });
     this._box(g, 0.7, counterY + 0.01, cCenterZ, 0.74, 0.04, cDepth - 0.02, lib.paint(0x111317, 0.3)); // cooktop glass
     for (const [bx, bz] of [[-0.16, -0.13], [0.16, -0.13], [-0.16, 0.13], [0.16, 0.13]]) {
       this._cyl(g, 0.7 + bx, counterY + 0.035, cCenterZ + bz, 0.08, 0.08, 0.01, lib.paint(0x2a2c30, 0.5));
@@ -657,11 +722,11 @@ export class Apartment {
     // Island with stools (faces +Z toward the living/dining side).
     const islX = 1.0;
     const islZ = -2.4;
-    this._box(g, islX, 0.45, islZ, 1.9, 0.86, 0.85, cabinet);
-    this._box(g, islX, 0.92, islZ, 1.96, 0.06, 0.95, counterMat);
+    this._box(g, islX, 0.45, islZ, 1.9, 0.86, 0.85, cabinet, { col: 'kitchenIsland' });
+    this._box(g, islX, 0.92, islZ, 1.96, 0.06, 0.95, counterMat, { col: 'kitchenIsland' });
     // waterfall overhang for stools on +Z side
     this._box(g, islX, 0.62, islZ + 0.5, 1.6, 0.4, 0.08, lib.paint(0x2a343d, 0.6), { cast: false });
-    for (const sx of [-0.5, 0.5]) this._buildStool(g, islX + sx, islZ + 0.78);
+    for (const sx of [-0.5, 0.5]) this._buildStool(g, islX + sx, islZ + 0.78, 'kitchenIsland');
     // fruit bowl on the island
     this._cyl(g, islX - 0.4, 0.98, islZ, 0.16, 0.1, 0.1, lib.ceramic(0xe8e2d6));
     for (const [ax, az] of [[-0.05, 0], [0.05, 0.03], [0, -0.05]]) {
@@ -672,11 +737,11 @@ export class Apartment {
     }
   }
 
-  _buildStool(parent, x, z) {
+  _buildStool(parent, x, z, col) {
     const lib = this.lib;
-    this._cyl(parent, x, 0.66, z, 0.17, 0.17, 0.06, lib.wood(0x7a5436, 0.45));
-    this._cyl(parent, x, 0.34, z, 0.03, 0.04, 0.6, lib.metal(0x2a2d31, 0.4, 0.8));
-    this._cyl(parent, x, 0.04, z, 0.18, 0.18, 0.03, lib.metal(0x2a2d31, 0.4, 0.8));
+    this._cyl(parent, x, 0.66, z, 0.17, 0.17, 0.06, lib.wood(0x7a5436, 0.45), { col });
+    this._cyl(parent, x, 0.34, z, 0.03, 0.04, 0.6, lib.metal(0x2a2d31, 0.4, 0.8), { col });
+    this._cyl(parent, x, 0.04, z, 0.18, 0.18, 0.03, lib.metal(0x2a2d31, 0.4, 0.8), { col });
   }
 
   // -- dining -----------------------------------------------------------------
@@ -688,15 +753,15 @@ export class Apartment {
     const woodT = lib.wood(0x8a5e3b, 0.4);
 
     // table top + legs
-    this._rbox(g, tx, 0.74, tz, 1.5, 0.06, 0.9, woodT, 0.02);
+    this._rbox(g, tx, 0.74, tz, 1.5, 0.06, 0.9, woodT, 0.02, { col: 'diningTable' });
     for (const sx of [-0.65, 0.65]) {
-      for (const sz of [-0.36, 0.36]) this._box(g, tx + sx, 0.37, tz + sz, 0.08, 0.74, 0.08, woodT);
+      for (const sz of [-0.36, 0.36]) this._box(g, tx + sx, 0.37, tz + sz, 0.08, 0.74, 0.08, woodT, { col: 'diningTable' });
     }
-    // chairs
-    this._buildChair(g, tx, tz + 0.72, 0); // +Z side, faces -Z (180)
-    this._buildChair(g, tx, tz - 0.72, Math.PI); // -Z side, faces +Z
-    this._buildChair(g, tx - 0.95, tz, Math.PI / 2); // -X side
-    this._buildChair(g, tx + 0.95, tz, -Math.PI / 2); // +X side
+    // chairs (each its own tight footprint)
+    this._buildChair(g, tx, tz + 0.72, 0, 'diningChairN'); // +Z side, faces -Z (180)
+    this._buildChair(g, tx, tz - 0.72, Math.PI, 'diningChairS'); // -Z side, faces +Z
+    this._buildChair(g, tx - 0.95, tz, Math.PI / 2, 'diningChairW'); // -X side
+    this._buildChair(g, tx + 0.95, tz, -Math.PI / 2, 'diningChairE'); // +X side
 
     // centerpiece
     this._cyl(g, tx, 0.82, tz, 0.06, 0.05, 0.16, lib.ceramic(0xb7c2c8, 0.3));
@@ -712,13 +777,14 @@ export class Apartment {
     this._accentLight(g, tx, 1.85, tz, 0xffd9a0, 8, 5);
   }
 
-  _buildChair(parent, x, z, ry) {
+  _buildChair(parent, x, z, ry, col) {
     const lib = this.lib;
     const mat = lib.wood(0x6f4a30, 0.45);
     const seatMat = lib.fabric(0xb9a98c);
     const c = new THREE.Group();
     c.position.set(x, 0, z);
     c.rotation.y = ry;
+    if (col) c.userData.col = col;
     // seat
     const seat = new THREE.Mesh(this.lib.roundedBox(0.44, 0.06, 0.44, 0.03), seatMat);
     seat.position.y = 0.46;
@@ -751,11 +817,11 @@ export class Apartment {
     const bx = -3.5;
     const frameMat = lib.wood(0x5a4636, 0.5);
     // headboard
-    this._rbox(g, bx, 0.65, backZ + 0.08, 1.74, 1.1, 0.12, lib.fabric(0x55606b), 0.04, { cast: false });
+    this._rbox(g, bx, 0.65, backZ + 0.08, 1.74, 1.1, 0.12, lib.fabric(0x55606b), 0.04, { cast: false, col: 'bed' });
     // base
-    this._box(g, bx, 0.28, -3.35, 1.7, 0.3, 2.1, frameMat);
+    this._box(g, bx, 0.28, -3.35, 1.7, 0.3, 2.1, frameMat, { col: 'bed' });
     // mattress
-    this._rbox(g, bx, 0.56, -3.3, 1.62, 0.22, 1.96, lib.fabric(0xf2efe8), 0.06);
+    this._rbox(g, bx, 0.56, -3.3, 1.62, 0.22, 1.96, lib.fabric(0xf2efe8), 0.06, { col: 'bed' });
     // duvet
     this._rbox(g, bx, 0.66, -3.05, 1.66, 0.14, 1.5, lib.fabric(0xb6c2cf), 0.08);
     // folded blanket at the foot
@@ -765,7 +831,7 @@ export class Apartment {
 
     // Nightstands + lamps (accent lights).
     for (const [nx, side] of [[-4.55, -1], [-2.45, 1]]) {
-      this._rbox(g, nx, 0.27, -4.0, 0.45, 0.5, 0.42, frameMat, 0.02);
+      this._rbox(g, nx, 0.27, -4.0, 0.45, 0.5, 0.42, frameMat, 0.02, { col: side < 0 ? 'nightstandL' : 'nightstandR' });
       this._box(g, nx, 0.42, -3.82, 0.4, 0.04, 0.3, lib.paint(0x4a3a2c, 0.6), { cast: false }); // drawer face
       // lamp
       this._cyl(g, nx, 0.62, -4.0, 0.05, 0.07, 0.22, lib.ceramic(0xcdbfa6));
@@ -777,7 +843,7 @@ export class Apartment {
 
     // Wardrobe against the left wall.
     const wbMat = lib.wood(0x6a5240, 0.45);
-    this._box(g, L.minX + 0.36, 1.05, -2.0, 0.6, 2.1, 1.6, wbMat);
+    this._box(g, L.minX + 0.36, 1.05, -2.0, 0.6, 2.1, 1.6, wbMat, { col: 'wardrobe' });
     this._box(g, L.minX + 0.67, 1.05, -1.6, 0.02, 2.0, 0.74, lib.paint(0x4a3a2c, 0.5), { cast: false });
     this._box(g, L.minX + 0.67, 1.05, -2.4, 0.02, 2.0, 0.74, lib.paint(0x4a3a2c, 0.5), { cast: false });
     for (const wz of [-1.78, -2.22]) this._cyl(g, L.minX + 0.68, 1.05, wz, 0.012, 0.012, 0.18, lib.chrome());
@@ -785,9 +851,9 @@ export class Apartment {
     // Desk + chair against the bedroom divider (x = bedDivX).
     const deskMat = lib.wood(0x8a6240, 0.4);
     const dx = L.bedDivX - 0.34;
-    this._box(g, dx, 0.73, -3.4, 0.55, 0.04, 1.2, deskMat); // top
-    this._box(g, dx, 0.37, -2.85, 0.5, 0.72, 0.05, deskMat); // leg panel
-    this._box(g, dx, 0.37, -3.95, 0.5, 0.72, 0.05, deskMat);
+    this._box(g, dx, 0.73, -3.4, 0.55, 0.04, 1.2, deskMat, { col: 'desk' }); // top
+    this._box(g, dx, 0.37, -2.85, 0.5, 0.72, 0.05, deskMat, { col: 'desk' }); // leg panel
+    this._box(g, dx, 0.37, -3.95, 0.5, 0.72, 0.05, deskMat, { col: 'desk' });
     // desk lamp + laptop
     this._cyl(g, dx - 0.1, 0.78, -3.7, 0.06, 0.08, 0.04, lib.metal(0x2a2d31, 0.4, 0.8));
     this._box(g, dx, 0.78, -3.2, 0.34, 0.02, 0.24, lib.metal(0x2a2d31, 0.4, 0.8)); // laptop base
@@ -795,7 +861,7 @@ export class Apartment {
     lid.position.set(dx, 0.9, -3.08);
     lid.rotation.x = -0.35;
     g.add(lid);
-    this._buildChair(g, dx - 0.11, -3.4, -Math.PI / 2); // tucked under the desk
+    this._buildChair(g, dx - 0.11, -3.4, -Math.PI / 2, 'deskChair'); // tucked under the desk
 
     // small rug
     const rug = new THREE.Mesh(lib.plane(1.8, 1.3), lib.rug('#3b566b', '#cdc1a8'));
@@ -817,16 +883,16 @@ export class Apartment {
     const cer = lib.ceramic();
 
     // Toilet (tank + bowl + lid) against the back wall, faces +Z.
-    this._box(g, 4.0, 0.55, backZ + 0.12, 0.42, 0.5, 0.18, cer); // tank
-    this._cyl(g, 4.0, 0.28, backZ + 0.38, 0.2, 0.22, 0.42, cer); // bowl
-    this._cyl(g, 4.0, 0.5, backZ + 0.4, 0.22, 0.22, 0.04, cer); // seat
-    this._box(g, 4.0, 0.1, backZ + 0.4, 0.36, 0.2, 0.36, cer, { cast: false }); // base
+    this._box(g, 4.0, 0.55, backZ + 0.12, 0.42, 0.5, 0.18, cer, { col: 'toilet' }); // tank
+    this._cyl(g, 4.0, 0.28, backZ + 0.38, 0.2, 0.22, 0.42, cer, { col: 'toilet' }); // bowl
+    this._cyl(g, 4.0, 0.5, backZ + 0.4, 0.22, 0.22, 0.04, cer, { col: 'toilet' }); // seat
+    this._box(g, 4.0, 0.1, backZ + 0.4, 0.36, 0.2, 0.36, cer, { cast: false, col: 'toilet' }); // base
 
     // Vanity on the right wall, faces -X. Cabinet + stone top + vessel sink + mirror.
     const vz = -2.4;
     const vCab = lib.wood(0x3a4750, 0.45);
-    this._box(g, rightX - 0.27, 0.42, vz, 0.5, 0.84, 1.0, vCab);
-    this._box(g, rightX - 0.27, 0.86, vz, 0.54, 0.05, 1.04, lib.counter());
+    this._box(g, rightX - 0.27, 0.42, vz, 0.5, 0.84, 1.0, vCab, { col: 'vanity' });
+    this._box(g, rightX - 0.27, 0.86, vz, 0.54, 0.05, 1.04, lib.counter(), { col: 'vanity' });
     this._cyl(g, rightX - 0.27, 0.94, vz, 0.16, 0.14, 0.1, cer); // vessel basin
     this._cyl(g, rightX - 0.45, 1.0, vz, 0.015, 0.015, 0.16, lib.chrome());
     this._cyl(g, rightX - 0.45, 1.08, vz - 0.04, 0.015, 0.015, 0.1, lib.chrome(), { rx: -Math.PI / 2.5 });
@@ -840,7 +906,7 @@ export class Apartment {
     // Shower in the back-right corner (tray + glass screen + fixtures).
     const shX = 5.4;
     const shZ = -3.95;
-    this._box(g, shX, 0.04, shZ, 1.05, 0.08, 1.0, lib.std('tray', { color: 0xeef1f3, roughness: 0.3 })); // tray
+    this._box(g, shX, 0.04, shZ, 1.05, 0.08, 1.0, lib.std('tray', { color: 0xeef1f3, roughness: 0.3 }), { col: 'shower' }); // tray
     // glass screen (front + side)
     const sg1 = new THREE.Mesh(lib.plane(1.05, 2.0), lib.glass(0xcfe0ec, 0.16));
     sg1.position.set(shX, 1.0, shZ + 0.5);

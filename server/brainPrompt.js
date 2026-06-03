@@ -238,6 +238,20 @@ export function buildPrompt(text, state) {
       cmd: 'point your left index finger downward',
       action: { durationMs: 700, pose: CALIBRATION_POSES.point_down_left_index, say: 'Pointing down.' },
     },
+    {
+      // RELATIVE / INCREMENTAL edit — READ state.pose and adjust from the CURRENT
+      // angle, don't reset from scratch. Here the right arm is already part-way up
+      // (RightUpperArm z=60, heading toward the +90 overhead), so "raise it higher"
+      // INCREASES that one joint's angle; emit only the joint that changes.
+      cmd: 'raise it higher (state.pose has RightUpperArm:[0,0,60])',
+      action: { durationMs: 600, pose: { RightUpperArm: [0, 0, 85] }, say: 'Higher!' },
+    },
+    {
+      // "the other arm" — MIRROR the last change to the opposite side (Left<->Right),
+      // negating the sideways (z) component (left up = -90, right up = +90).
+      cmd: 'now raise the other arm too (state.pose has RightUpperArm:[0,0,85])',
+      action: { durationMs: 600, pose: { LeftUpperArm: [0, 0, -85] }, say: 'Both up!' },
+    },
   ];
 
   const exampleText = examples.map((e) => `- "${e.cmd}"\n  ${j(e.action)}`).join('\n');
@@ -274,6 +288,12 @@ RULES:
   - Bare/forward walk ("walk", "walk around", "walk forward", "walk a few steps", "pace") -> walk a few meters ahead of the CURRENT position in the CURRENT facing. With state.position {x,z} and state.faceDeg (0=+Z, 90=+X): x'=x+sin(faceDeg)*d, z'=z+cos(faceDeg)*d (d~2.5), then moveTo:{"x":x',"z":z'}.
   - Only use a leg "sequence" when the command EXPLICITLY says to stay put ("march in place", "in place", "on the spot").
 - FURNITURE: the CURRENT BODY STATE may include "seats" and/or "beds" (named furniture you can sit or lie on). To sit on / lie on a named piece, emit moveTo:{"target":"<that furniture name>"} TOGETHER WITH the sitting/lying pose — the engine places the body on the furniture. Do NOT sit/lie in place when a piece of furniture is named; only sit in place (lower root.y) when no furniture is named.
+- RELATIVE / INCREMENTAL / UNDO / REPEAT / "OTHER SIDE" commands — USE THE MEMORY in CURRENT BODY STATE. It carries "pose" (the EXACT current local-euler angle of every non-rest joint), "currentAction" (what it is doing now), "atRest" (true when neutral), and "history" (your last few commands + results, oldest first). Build ON TOP of the current state; do NOT restart from rest:
+  - "raise/lift it higher", "lower it", "more", "a bit", "further": find the relevant joint in "pose" and ADJUST its CURRENT angle in the requested direction (e.g. raising the right arm = move RightUpperArm toward +90 overhead from its current value, lowering = back toward its rest); emit ONLY the joint(s) that change.
+  - "the other arm/leg/hand/side", "now the other one", "same with the left": MIRROR the most recent change onto the OPPOSITE-side joint (Left<->Right), negating the sideways (z) component as the worked examples show.
+  - "turn the other way" / "turn around": set root.faceDeg to the current faceDeg + 180.
+  - "do that again", "repeat", "same thing", "one more time": re-issue the action implied by the most recent relevant "history" entry.
+  - "undo", "go back", "never mind": revert toward the PREVIOUS state — set the changed joints back toward their pre-change values, or to REST to neutralize. "go back to standing" / "stand" / "get up" / "back to rest" => emit the REST pose for the affected joints with root.y:0 (and no pitch) to un-sit / un-lie.
 - Keep motions physically plausible (don't break joints past human limits).
 - Use the worked examples as the ground truth for what angle numbers produce what posture.
 
@@ -282,7 +302,8 @@ ${exampleText}
 ${buildSkillsSection(text)}
 AVAILABLE LOCATIONS: ${locations}
 
-CURRENT BODY STATE: ${j(state || {})}
+CURRENT BODY STATE — your live working memory; READ IT before answering relative/incremental/undo/repeat commands. Fields: "pose" = the EXACT current LOCAL euler angles (deg) of every NON-REST joint (joints not listed are at REST); "atRest" = true when fully neutral; "currentAction" = what you are doing now; "history" = your last few commands as {cmd,result} (oldest first); plus "position"{x,z}, "faceDeg", "posture", "room", "seats"/"beds", "lastSay":
+${j(state || {})}
 
 USER COMMAND: "${String(text || '').replace(/"/g, "'")}"
 
