@@ -81,6 +81,7 @@ export class CharacterHuman {
       if (o.isSkinnedMesh) { this._skinned.push(o); o.frustumCulled = false; }
       if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; }
     });
+    this._improveMaterials(scene);
 
     const { boneMap, report, bones } = buildBoneMap(scene);
     this._boneMap = boneMap;
@@ -111,6 +112,36 @@ export class CharacterHuman {
     this._retargeter = new HumanRetargeter({ root: scene, boneMap, object3D: this.object3D });
     this._retargeter.apply(this._canonPose); // settle into the latest (default rest) pose
     this._usable = true;
+  }
+
+  /**
+   * Light-touch material pass so ANY dropped-in GLB shades nicely. A textured
+   * PBR avatar (e.g. the bundled Ready Player Me human, with skin/cloth/eye
+   * maps) is left essentially as-is; an UNTEXTURED, flat-colored rig (e.g. a
+   * bare Mixamo Xbot) instead gets matte, non-metallic, smoothly-shaded skin/
+   * cloth materials rather than the odd defaults some exports carry (the Xbot's
+   * joints ship at metalness 0.5, which reads as shiny plastic).
+   */
+  _improveMaterials(scene) {
+    const seen = new Set();
+    scene.traverse((o) => {
+      if (!o.isMesh && !o.isSkinnedMesh) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!m || seen.has(m.uuid)) continue;
+        seen.add(m.uuid);
+        if ('envMapIntensity' in m) m.envMapIntensity = 1.0;
+        if (m.flatShading) m.flatShading = false;
+        const textured = !!(m.map || m.normalMap);
+        if (!textured && m.isMeshStandardMaterial) {
+          m.metalness = Math.min(m.metalness ?? 0, 0.05); // skin/cloth isn't metal
+          if (!(m.roughness >= 0.35 && m.roughness <= 0.92)) m.roughness = 0.72;
+        }
+        m.needsUpdate = true;
+      }
+      const g = o.geometry;
+      if (g && !g.getAttribute('normal')) g.computeVertexNormals();
+    });
   }
 
   /** Bake the upright/facing rotation, then scale to height and feet-to-floor. */
