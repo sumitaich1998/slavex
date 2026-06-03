@@ -48,9 +48,12 @@ scene.add(characterManager.object3D);
 // Drive the engine with the apartment's RUNTIME collider set (furniture footprints
 // measured off the actual meshes + LAYOUT-derived walls) so collision matches what
 // is drawn — and the per-frame constraint blocks ALL motion sources, not just walks.
+// `surfaces` are the measured occupiable tops (stand/sit/lie) so the engine can
+// GROUND postures on them (e.g. stand on the table) and report them to the brain.
 const poseEngine = new PoseEngine(characterManager, apartment.locations, {
   colliders: apartment.colliders,
   bounds: apartment.walkableBounds,
+  surfaces: apartment.surfaces,
 });
 
 // Resume where we left off: restore the saved pose + root + history BEFORE the

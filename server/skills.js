@@ -514,3 +514,91 @@ export function expandSubskills(selected, opts = {}) {
   }
   return out;
 }
+
+// -----------------------------------------------------------------------------
+// buildCatalog  —  the ALWAYS-ON skill vocabulary, HARD-bounded (scales to 900+)
+// -----------------------------------------------------------------------------
+// Every prompt lists the WHOLE motion vocabulary so the brain knows what it can
+// compose — but that list must stay CHEAP as the library grows into the many
+// hundreds. So the catalog is hard-capped at CATALOG_BUDGET characters and
+// DEGRADES GRACEFULLY as the library grows:
+//   T1  "name [category]: short description"      (small library — richest)
+//   T2  "name [category]"                          (medium — drop descriptions)
+//   T3  grouped by category, ALL names + counts    (large — drop per-skill lines)
+//   T4  grouped by category, names per category CAPPED with "…+N more"  (900+)
+// At T4 the budget is SHARED ACROSS CATEGORIES so EVERY category survives (we
+// never truncate whole categories off the end); a final line-boundary cut is the
+// absolute backstop. This keeps a full buildPrompt bounded no matter the size.
+export const CATALOG_BUDGET = 6000;
+
+/** First sentence of a description, hard-capped, so catalog lines stay short. */
+function shortDescription(desc, max) {
+  const d = String(desc || '').replace(/\s+/g, ' ').trim();
+  if (!d) return '(no description)';
+  const m = d.match(/^(.{0,200}?[.!?])(\s|$)/);
+  let out = m ? m[1] : d;
+  if (out.length > max) out = `${out.slice(0, max - 1).trimEnd()}…`;
+  return out;
+}
+
+/**
+ * Render the bounded catalog of EVERY skill. Never throws; returns '' for empty.
+ * @param {Array<object>} all     skill objects (e.g. from loadSkills())
+ * @param {number} [budget]       max characters (defaults to CATALOG_BUDGET)
+ * @returns {string}
+ */
+export function buildCatalog(all, budget = CATALOG_BUDGET) {
+  const list = Array.isArray(all) ? all.filter(Boolean) : [];
+  if (!list.length) return '';
+  const cap = Number.isFinite(budget) && budget > 0 ? Math.floor(budget) : CATALOG_BUDGET;
+  const cat = (s) => (s.category ? ` [${s.category}]` : '');
+
+  // T1: rich — one line per skill with a short description.
+  const detailed = list
+    .map((s) => `- ${s.name}${cat(s)}: ${shortDescription(s.description, 140)}`)
+    .join('\n');
+  if (detailed.length <= cap) return detailed;
+
+  // T2: compact — one line per skill, name + category only.
+  const compact = list.map((s) => `- ${s.name}${cat(s)}`).join('\n');
+  if (compact.length <= cap) return compact;
+
+  // Group names by category (every skill represented from here down).
+  const byCat = new Map();
+  for (const s of list) {
+    const c = s.category || 'other';
+    if (!byCat.has(c)) byCat.set(c, []);
+    byCat.get(c).push(s.name);
+  }
+  const cats = [...byCat.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [, names] of cats) names.sort();
+
+  // T3: grouped — ALL names, grouped by category with a count.
+  const groupedAll = cats.map(([c, names]) => `- ${c} (${names.length}): ${names.join(', ')}`).join('\n');
+  if (groupedAll.length <= cap) return groupedAll;
+
+  // T4: grouped + per-category cap so EVERY category survives the budget. Each
+  // category gets a fair share of the budget and fills names until it's used.
+  const share = Math.max(48, Math.floor(cap / Math.max(1, cats.length)));
+  const lines = cats.map(([c, names]) => {
+    const head = `- ${c} (${names.length}): `;
+    const shown = [];
+    let len = head.length;
+    for (const n of names) {
+      const add = (shown.length ? 2 : 0) + n.length; // ", " + name
+      if (len + add + 12 > share) break; // reserve ~12 chars for the "…+N more"
+      shown.push(n);
+      len += add;
+    }
+    const more = names.length - shown.length;
+    const tail = more > 0 ? `${shown.length ? ', ' : ''}…+${more} more` : '';
+    return `${head}${shown.join(', ')}${tail}`;
+  });
+  let grouped = lines.join('\n');
+  if (grouped.length > cap) {
+    const cut = grouped.slice(0, cap);
+    const nl = cut.lastIndexOf('\n');
+    grouped = `${(nl > 0 ? cut.slice(0, nl) : cut).trimEnd()}\n- … (catalog truncated to stay within budget)`;
+  }
+  return grouped;
+}

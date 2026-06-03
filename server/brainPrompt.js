@@ -8,7 +8,13 @@
 // =============================================================================
 
 import { CONVENTION, JOINT_NAMES, CALIBRATION_POSES } from '../src/character/rig.js';
-import { loadSkills, selectSkills, expandSubskills, ALWAYS_ON_SKILL } from './skills.js';
+import {
+  loadSkills,
+  selectSkills,
+  expandSubskills,
+  buildCatalog,
+  ALWAYS_ON_SKILL,
+} from './skills.js';
 
 const j = (obj) => JSON.stringify(obj);
 
@@ -30,54 +36,12 @@ const j = (obj) => JSON.stringify(obj);
 const MAX_PRIMARY_SKILLS = 5; // top-ranked composite/atomic bodies to inject first
 const MAX_BODY_SKILLS = 8; // HARD cap on TOTAL injected bodies (primaries + subskills + balance)
 const BODY_BUDGET = 9000; // ...AND a total injected-body character budget
-const CATALOG_BUDGET = 4500; // max chars for the always-present catalog of ALL skills
-// With a fixed prompt base (~7.5k), these caps keep the whole prompt well under
-// ~22k chars no matter how many skills exist (the slow, expensive part is the
-// bodies — hard-capped — while the catalog stays cheap and bounded too).
-
-/** First sentence of a description, hard-capped, so catalog lines stay short. */
-function shortDescription(desc, max) {
-  const d = String(desc || '').replace(/\s+/g, ' ').trim();
-  if (!d) return '(no description)';
-  const m = d.match(/^(.{0,200}?[.!?])(\s|$)/);
-  let out = m ? m[1] : d;
-  if (out.length > max) out = `${out.slice(0, max - 1).trimEnd()}…`;
-  return out;
-}
-
-/**
- * Build the catalog of EVERY skill, bounded by CATALOG_BUDGET. Degrades from
- * "name [category]: short description" -> "name [category]" -> grouped-by-category
- * so the prompt stays bounded regardless of how many skills exist.
- */
-function buildCatalog(all) {
-  const cat = (s) => (s.category ? ` [${s.category}]` : '');
-
-  // Tier 1: rich — one line per skill with a short description.
-  const detailed = all.map((s) => `- ${s.name}${cat(s)}: ${shortDescription(s.description, 140)}`);
-  if (detailed.join('\n').length <= CATALOG_BUDGET) return detailed.join('\n');
-
-  // Tier 2: compact — one line per skill, name + category only.
-  const compact = all.map((s) => `- ${s.name}${cat(s)}`);
-  if (compact.join('\n').length <= CATALOG_BUDGET) return compact.join('\n');
-
-  // Tier 3: grouped — names only, grouped by category (still lists every skill).
-  const byCat = new Map();
-  for (const s of all) {
-    const c = s.category || 'other';
-    if (!byCat.has(c)) byCat.set(c, []);
-    byCat.get(c).push(s.name);
-  }
-  const grouped = [...byCat.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([c, names]) => `- ${c}: ${names.sort().join(', ')}`)
-    .join('\n');
-  if (grouped.length <= CATALOG_BUDGET) return grouped;
-  // Extreme library: truncate at a line boundary so the prompt stays bounded.
-  const cut = grouped.slice(0, CATALOG_BUDGET);
-  const lastNl = cut.lastIndexOf('\n');
-  return `${(lastNl > 0 ? cut.slice(0, lastNl) : cut).trimEnd()}\n- … (catalog truncated to stay within budget)`;
-}
+// The ALWAYS-ON catalog is built (and hard-bounded to CATALOG_BUDGET ≈ 6000) by
+// skills.js#buildCatalog — it owns library presentation and degrades gracefully
+// as the library grows to 900+. With a fixed prompt base (~8.5k), these caps keep
+// the whole prompt well under ~30k chars no matter how many skills exist: the
+// slow/expensive part is the bodies (hard-capped here), while the catalog stays
+// cheap and bounded too.
 
 /** Full injected body for a relevant skill, labelled with its category. A
  *  `subskill` is an atomic building block pulled in because a selected composite
@@ -93,8 +57,11 @@ function truncateBody(text, max) {
   return `${text.slice(0, Math.max(0, max - 16)).trimEnd()}\n… (truncated)`;
 }
 
-/** Build the SKILLS section: a full compact catalog + bounded relevant bodies. */
-function buildSkillsSection(text) {
+/** Build the SKILLS section: a full compact catalog + bounded relevant bodies.
+ *  Exported so the prompt's size can be measured/bounded in tests (the catalog is
+ *  capped by skills.js#CATALOG_BUDGET and the bodies by MAX_BODY_SKILLS/BODY_BUDGET,
+ *  keeping the whole prompt < ~30k chars no matter how big the library grows). */
+export function buildSkillsSection(text) {
   let all = [];
   try {
     all = loadSkills();
@@ -174,7 +141,7 @@ function buildSkillsSection(text) {
   return `
 MOTION SKILLS — reusable motions you COMPOSE to build the Action. A single command often needs several (e.g. "point up" = move-arm + move-hand-and-fingers). Skills are LAYERED: ATOMIC skills move one body part/primitive (move-arm, move-leg, move-torso, …); COMPOSITE skills (dances, sports, exercises, whole-body gestures, navigation) are built FROM those atomics and list them under "Composes". The CATALOG lists EVERY available skill so you know what exists; full step-by-step guidance (exact joints + example angles) is shown only for the skills most relevant to THIS command, together with the atomic building blocks they compose. If a fitting skill is only in the catalog, infer it from its name/category and the conventions above — and prefer a specific named skill over a generic one when both fit.
 
-SKILL CATALOG (every available skill — name [category]; descriptions shown when the library is small):
+SKILL CATALOG (your motion vocabulary — name [category]; descriptions shown when the library is small, otherwise compacted and grouped by category to stay bounded as the library grows):
 ${catalog}
 
 RELEVANT SKILL DETAILS (full guidance for the skills closest to this command, plus the atomic building blocks they compose):
@@ -222,6 +189,23 @@ export function buildPrompt(text, state) {
     {
       cmd: 'sit down',
       action: { durationMs: 900, pose: CALIBRATION_POSES.sit, root: { y: -0.45 }, say: 'Taking a seat.' },
+    },
+    {
+      // POSTURE: lie on the floor — set "posture" and let the engine ground the
+      // body flat on the floor. NO root.y, NO moveTo (the floor is the support).
+      cmd: 'lie down on the floor',
+      action: { durationMs: 1400, posture: 'lieBack', say: 'Lying down.' },
+    },
+    {
+      // POSTURE: sit on the floor — engine grounds the pelvis on the floor.
+      cmd: 'sit on the floor',
+      action: { durationMs: 1100, posture: 'sitFloor', say: 'Getting comfy.' },
+    },
+    {
+      // POSTURE + SURFACE: stand ON the table — "standOn" + the standable surface
+      // from state.surfaces; the engine lifts the feet onto its top (no root.y).
+      cmd: 'stand on the table',
+      action: { durationMs: 2200, posture: 'standOn', moveTo: { target: 'tableTop' }, say: 'Up I go!' },
     },
     {
       cmd: 'walk to the kitchen',
@@ -274,8 +258,9 @@ ACTION JSON SCHEMA (all fields optional except durationMs; output ONLY fields yo
     "loop": true | number,             // true = loop forever, N = repeat N times
     "frames": [ { "t": 0..1, "pose": {..}, "root": { "x":n,"y":n,"z":n,"faceDeg":n } } ]
   },
-  "moveTo": { "target": "<locationName>", "x": number, "z": number, "faceDeg": number },  // WALK: target=named place OR x,z=a point to walk to
-  "root": { "x":n, "y":n, "z":n, "faceDeg":n },  // move/turn the whole body; y<0 lowers (e.g. sitting)
+  "moveTo": { "target": "<locationName>", "x": number, "z": number, "faceDeg": number },  // WALK: target=named place/surface OR x,z=a point to walk to
+  "posture": "stand|standOn|sit|sitFloor|kneel|crouch|lieBack|lieFront|lieSide",  // body posture; the ENGINE GROUNDS the body on its support (floor, or the moveTo.target surface) so it never floats/clips — do NOT also set root.y
+  "root": { "x":n, "y":n, "z":n, "faceDeg":n },  // move/turn the whole body; y<0 lowers (only for ad-hoc dips WITHOUT a posture)
   "lookAt": [x,y,z]
 }
 
@@ -287,7 +272,15 @@ RULES:
   - Named place ("walk to the kitchen") -> moveTo:{"target":"<one of AVAILABLE LOCATIONS>"}.
   - Bare/forward walk ("walk", "walk around", "walk forward", "walk a few steps", "pace") -> walk a few meters ahead of the CURRENT position in the CURRENT facing. With state.position {x,z} and state.faceDeg (0=+Z, 90=+X): x'=x+sin(faceDeg)*d, z'=z+cos(faceDeg)*d (d~2.5), then moveTo:{"x":x',"z":z'}.
   - Only use a leg "sequence" when the command EXPLICITLY says to stay put ("march in place", "in place", "on the spot").
-- FURNITURE: the CURRENT BODY STATE may include "seats" and/or "beds" (named furniture you can sit or lie on). To sit on / lie on a named piece, emit moveTo:{"target":"<that furniture name>"} TOGETHER WITH the sitting/lying pose — the engine places the body on the furniture. Do NOT sit/lie in place when a piece of furniture is named; only sit in place (lower root.y) when no furniture is named.
+- POSTURE & SURFACES (PREFERRED for lying / sitting on the floor / standing on things / getting onto furniture): set "posture" and let the ENGINE GROUND the body on its support so it never floats or clips. NEVER hand-set root.y for a posture — the engine owns the height/tilt.
+  - Lie on the FLOOR: "posture":"lieBack" (face up), "lieFront" (face down) or "lieSide" — NO moveTo. Add a "pose" only to shape the limbs (spread arms/legs, curl up, etc.).
+  - Sit on the FLOOR: "posture":"sitFloor". Kneel: "posture":"kneel". Crouch: "posture":"crouch". (In-place floor postures take NO moveTo.)
+  - Sit on a SEAT: "posture":"sit" + moveTo:{"target":"<a sit anchor from state.surfaces, e.g. couchSeat / diningChair / deskChair / stool / toiletSeat>"}.
+  - Stand ON something: "posture":"standOn" + moveTo:{"target":"<a standable surface from state.surfaces, e.g. tableTop / counterTop / islandTop / deskTop / coffeeTableTop / bedTop / couchTop / stoolTop>"}.
+  - Lie on a BED: "posture":"lieBack" (or lieFront/lieSide) + moveTo:{"target":"bedLie"}.
+  - Get UP / back to standing: "posture":"stand" (the engine grounds the feet on the floor and clears any lying tilt) — also drops the body off a surface back to the floor.
+  - SURFACES come from state.surfaces: each is {name, kind:'stand'|'sit'|'lie', topHeight, x, z}. Pick one whose kind matches what you're doing; the engine settles the body onto its top.
+- FURNITURE (legacy in-place path, still valid): the CURRENT BODY STATE may also include "seats" and/or "beds" (named furniture you can sit or lie on). To sit on / lie on a named piece without "posture", emit moveTo:{"target":"<that furniture name>"} TOGETHER WITH the sitting/lying pose — the engine places the body on the furniture. Do NOT sit/lie in place when a piece of furniture is named; only sit in place (lower root.y) when no furniture is named AND you are not using "posture".
 - RELATIVE / INCREMENTAL / UNDO / REPEAT / "OTHER SIDE" commands — USE THE MEMORY in CURRENT BODY STATE. It carries "pose" (the EXACT current local-euler angle of every non-rest joint), "currentAction" (what it is doing now), "atRest" (true when neutral), and "history" (your last few commands + results, oldest first). Build ON TOP of the current state; do NOT restart from rest:
   - "raise/lift it higher", "lower it", "more", "a bit", "further": find the relevant joint in "pose" and ADJUST its CURRENT angle in the requested direction (e.g. raising the right arm = move RightUpperArm toward +90 overhead from its current value, lowering = back toward its rest); emit ONLY the joint(s) that change.
   - "the other arm/leg/hand/side", "now the other one", "same with the left": MIRROR the most recent change onto the OPPOSITE-side joint (Left<->Right), negating the sideways (z) component as the worked examples show.
@@ -302,7 +295,7 @@ ${exampleText}
 ${buildSkillsSection(text)}
 AVAILABLE LOCATIONS: ${locations}
 
-CURRENT BODY STATE — your live working memory; READ IT before answering relative/incremental/undo/repeat commands. Fields: "pose" = the EXACT current LOCAL euler angles (deg) of every NON-REST joint (joints not listed are at REST); "atRest" = true when fully neutral; "currentAction" = what you are doing now; "history" = your last few commands as {cmd,result} (oldest first); plus "position"{x,z}, "faceDeg", "posture", "room", "seats"/"beds", "lastSay":
+CURRENT BODY STATE — your live working memory; READ IT before answering relative/incremental/undo/repeat commands. Fields: "pose" = the EXACT current LOCAL euler angles (deg) of every NON-REST joint (joints not listed are at REST); "atRest" = true when fully neutral; "currentAction" = what you are doing now; "history" = your last few commands as {cmd,result} (oldest first); "posture" = the CURRENT posture (stand/standOn/sit/sitFloor/kneel/crouch/lieBack/lieFront/lieSide); "surfaces" = the occupiable surfaces you can stand on / sit on / lie on, each {name,kind:'stand'|'sit'|'lie',topHeight,x,z}; plus "position"{x,z}, "faceDeg", "room", "seats"/"beds", "lastSay":
 ${j(state || {})}
 
 USER COMMAND: "${String(text || '').replace(/"/g, "'")}"

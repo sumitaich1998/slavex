@@ -10,6 +10,7 @@
 // {
 //   say?:        string,                     // short line the character "says"
 //   durationMs:  number,                     // transition time (REQUIRED in output)
+//   posture?:    string,                     // a PHYSICAL posture (see POSTURES)
 //   pose?:       { [jointName]: [x,y,z] },   // absolute local euler degrees
 //   sequence?:   {                           // keyframed animation
 //     loop?: boolean | number,               // true = forever, N = N times
@@ -21,6 +22,12 @@
 //   root?:       { x?:number, y?:number, z?:number, faceDeg?:number },
 //   lookAt?:     [x,y,z]
 // }
+//
+// `posture` is the high-level intent of how the WHOLE body should rest on its
+// support (the floor by default, or a named SURFACE via moveTo.target). The
+// PoseEngine GROUNDS it — it computes the root height + body tilt so the lowest
+// contact (feet / seat / knees / the lying body) rests exactly on the support
+// (never floating, never clipping). See PoseEngine for the grounding model.
 // =============================================================================
 
 import { JOINT_NAMES } from './character/rig.js';
@@ -29,6 +36,22 @@ export const DEFAULT_DURATION_MS = 800;
 const MIN_DURATION_MS = 100;
 const MAX_DURATION_MS = 12000;
 const ANGLE_LIMIT = 180;
+
+// The closed set of physical postures the engine knows how to GROUND. The brain
+// may emit any of these in `posture`; anything else is ignored (never throws).
+//   stand     — upright, feet on the support (floor)
+//   standOn   — upright, feet on an ELEVATED support named by moveTo.target
+//   sit       — seated (pelvis on a seat surface; the classic chair/sofa settle)
+//   sitFloor  — seated low on the floor (e.g. cross-legged)
+//   kneel     — kneeling, shins/knees on the support
+//   crouch    — squatting low, feet on the support
+//   lieBack   — supine (on the back), body horizontal on the support
+//   lieFront  — prone (face down), body horizontal on the support
+//   lieSide   — on the side, body horizontal on the support
+export const POSTURES = [
+  'stand', 'standOn', 'sit', 'sitFloor', 'kneel', 'crouch', 'lieBack', 'lieFront', 'lieSide',
+];
+const POSTURE_SET = new Set(POSTURES);
 
 // Fast membership lookup for joint-name validation.
 const JOINT_SET = new Set(JOINT_NAMES);
@@ -117,8 +140,8 @@ function cleanMoveTo(raw) {
 /**
  * normalizeAction(raw) -> clean Action. Permissive but safe; never throws.
  * @param {any} raw
- * @returns {{say?:string, durationMs:number, pose?:object, sequence?:object,
- *            moveTo?:object, root?:object, lookAt?:number[]}}
+ * @returns {{say?:string, durationMs:number, posture?:string, pose?:object,
+ *            sequence?:object, moveTo?:object, root?:object, lookAt?:number[]}}
  */
 export function normalizeAction(raw) {
   try {
@@ -130,6 +153,13 @@ export function normalizeAction(raw) {
 
     if (typeof raw.say === 'string' && raw.say.trim()) {
       action.say = raw.say.trim().slice(0, 400);
+    }
+
+    // Optional physical posture. Validated against the closed POSTURES enum;
+    // unknown/garbage values are silently dropped (permissive, never throws).
+    if (typeof raw.posture === 'string') {
+      const p = raw.posture.trim();
+      if (POSTURE_SET.has(p)) action.posture = p;
     }
 
     const pose = cleanPose(raw.pose);

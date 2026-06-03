@@ -50,6 +50,29 @@ const L = LAYOUT;
 // plus the furniture footprints measured off the meshes built below.)
 export { colliders, walkableBounds, doorways, rooms, navWaypoints, BODY_RADIUS } from './nav.js';
 
+// STANDABLE surfaces — flat tops a body can stand ON. Each maps to the meshes
+// tagged `userData.surf` (built below); `_deriveSurfaces` MEASURES the world-space
+// top height + XZ footprint off those exact meshes, so the surface data can never
+// drift from what is drawn (mirrors how furniture colliders are measured). `face`
+// is the facing the body settles to when it stands on the surface.
+const STAND_SURFACE_DEFS = {
+  tableTop: { face: 0 }, // dining table
+  coffeeTableTop: { face: 0 },
+  islandTop: { face: 0 }, // kitchen island
+  counterTop: { face: 180 }, // kitchen back-wall counter (face into the room)
+  deskTop: { face: 90 }, // bedroom desk
+  bedTop: { face: 0 }, // stand on the bed (mattress)
+  couchTop: { face: -90 }, // stand on the sofa seat
+  stoolTop: { face: 180 }, // kitchen-island bar stool
+};
+
+// Live, import-able snapshot of the occupiable surfaces of the LAST-constructed
+// apartment ({ name, kind, topHeight, x, z, faceDeg, footprint:{w,d} }). It is
+// (re)assigned by the constructor once the meshes have been measured, so
+// `import { surfaces } from '.../Apartment.js'` sees real numbers. Also exposed
+// on the instance as `apartment.surfaces` (the canonical handle main.js uses).
+export let surfaces = [];
+
 export class Apartment {
   constructor() {
     this.object3D = new THREE.Group();
@@ -132,6 +155,19 @@ export class Apartment {
       // pillows (z≈-4.0); faceDeg 0 keeps the long axis along the bed (Z).
       bedLie: { x: -3.5, z: -2.5, faceDeg: 0, kind: 'lie', lieHeight: 0.67 },
     };
+
+    // Occupiable surfaces (stand / sit / lie), with their MEASURED top heights +
+    // footprints. STAND tops are measured off the `surf`-tagged meshes; SIT/LIE
+    // are surfaced from the interaction anchors above (so a single uniform list
+    // tells the brain everything it can stand-on / sit-on / lie-on). Exposed on
+    // the instance + via the module-level `surfaces` export.
+    try {
+      this.surfaces = this._buildSurfaces();
+    } catch (err) {
+      console.warn('[Apartment] surface derivation failed', err);
+      this.surfaces = [];
+    }
+    surfaces = this.surfaces;
   }
 
   // ---------------------------------------------------------------------------
@@ -144,7 +180,7 @@ export class Apartment {
     return g;
   }
 
-  /** Add a box mesh in WORLD coords. opts: {cast, recv, ry, col} */
+  /** Add a box mesh in WORLD coords. opts: {cast, recv, ry, col, surf} */
   _box(parent, x, y, z, w, h, d, mat, opts = {}) {
     const m = new THREE.Mesh(this.lib.box(w, h, d), mat);
     m.position.set(x, y, z);
@@ -152,6 +188,7 @@ export class Apartment {
     m.castShadow = opts.cast !== false;
     m.receiveShadow = opts.recv !== false;
     if (opts.col) m.userData.col = opts.col;
+    if (opts.surf) m.userData.surf = opts.surf;
     parent.add(m);
     return m;
   }
@@ -163,6 +200,7 @@ export class Apartment {
     m.castShadow = opts.cast !== false;
     m.receiveShadow = opts.recv !== false;
     if (opts.col) m.userData.col = opts.col;
+    if (opts.surf) m.userData.surf = opts.surf;
     parent.add(m);
     return m;
   }
@@ -175,6 +213,7 @@ export class Apartment {
     m.castShadow = opts.cast !== false;
     m.receiveShadow = opts.recv !== false;
     if (opts.col) m.userData.col = opts.col;
+    if (opts.surf) m.userData.surf = opts.surf;
     parent.add(m);
     return m;
   }
@@ -229,6 +268,73 @@ export class Apartment {
       furniture.push({ minX: g.minX, maxX: g.maxX, minZ: g.minZ, maxZ: g.maxZ, type: 'furniture', name });
     }
     return [...walls, ...furniture];
+  }
+
+  /**
+   * The full set of occupiable surfaces: the MEASURED standable tops + the SIT
+   * and LIE interaction anchors (re-expressed in the uniform surface schema).
+   * @returns {Array<{name,kind:'stand'|'sit'|'lie',topHeight,x,z,faceDeg,footprint:{w,d}}>}
+   */
+  _buildSurfaces() {
+    const r2 = (n) => Math.round(n * 1000) / 1000;
+    const out = this._deriveSurfaces(); // measured STAND tops
+
+    // SIT / LIE anchors -> uniform surface entries (topHeight = seat/mattress top).
+    for (const name of Object.keys(this.locations)) {
+      const l = this.locations[name];
+      if (!l) continue;
+      if (l.kind === 'sit' && typeof l.seatHeight === 'number') {
+        out.push({ name, kind: 'sit', topHeight: r2(l.seatHeight), x: r2(l.x), z: r2(l.z), faceDeg: l.faceDeg ?? 0, footprint: { w: 0.45, d: 0.45 } });
+      } else if (l.kind === 'lie' && typeof l.lieHeight === 'number') {
+        out.push({ name, kind: 'lie', topHeight: r2(l.lieHeight), x: r2(l.x), z: r2(l.z), faceDeg: l.faceDeg ?? 0, footprint: { w: 1.6, d: 2.0 } });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * MEASURE every standable surface off its `userData.surf`-tagged mesh(es): the
+   * world-space top (max Y) + the XZ footprint (center + size). Meshes sharing a
+   * `surf` name merge into one surface. This reads the SAME meshes that draw the
+   * tops, so a stand surface's height/footprint can never disagree with the scene.
+   * @returns {Array<{name,kind:'stand',topHeight,x,z,faceDeg,footprint:{w,d}}>}
+   */
+  _deriveSurfaces() {
+    this.object3D.updateMatrixWorld(true);
+    const groups = new Map();
+    const box = new THREE.Box3();
+    this.object3D.traverse((o) => {
+      const name = o.userData && o.userData.surf;
+      if (!name) return;
+      box.setFromObject(o);
+      if (!Number.isFinite(box.min.x) || !Number.isFinite(box.max.y)) return;
+      let g = groups.get(name);
+      if (!g) {
+        g = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity, maxY: -Infinity };
+        groups.set(name, g);
+      }
+      g.minX = Math.min(g.minX, box.min.x);
+      g.maxX = Math.max(g.maxX, box.max.x);
+      g.minZ = Math.min(g.minZ, box.min.z);
+      g.maxZ = Math.max(g.maxZ, box.max.z);
+      g.maxY = Math.max(g.maxY, box.max.y);
+    });
+
+    const r2 = (n) => Math.round(n * 1000) / 1000;
+    const out = [];
+    for (const [name, g] of groups) {
+      const def = STAND_SURFACE_DEFS[name] || { face: 0 };
+      out.push({
+        name,
+        kind: 'stand',
+        topHeight: r2(g.maxY),
+        x: r2((g.minX + g.maxX) / 2),
+        z: r2((g.minZ + g.maxZ) / 2),
+        faceDeg: def.face,
+        footprint: { w: r2(g.maxX - g.minX), d: r2(g.maxZ - g.minZ) },
+      });
+    }
+    return out;
   }
 
   // -- floor (wood everywhere, tile overlay in kitchen + bath) ----------------
@@ -496,10 +602,10 @@ export class Apartment {
     this._rbox(g, cx + 0.42, 0.62, cz, 0.16, 0.62, 2.5, fab, 0.06, { col: 'sofa' }); // backrest (+X side)
     this._rbox(g, cx - 0.42, 0.5, cz + 1.2, 0.95, 0.5, 0.16, fab, 0.06, { col: 'sofa' }); // arm
     this._rbox(g, cx - 0.42, 0.5, cz - 1.2, 0.95, 0.5, 0.16, fab, 0.06, { col: 'sofa' }); // arm
-    // seat + back cushions
+    // seat + back cushions (seat cushions carry the standable-surface tag)
     const cu = lib.fabric(0x7d8a98);
     for (let i = -1; i <= 1; i++) {
-      this._rbox(g, cx - 0.05, 0.42, cz + i * 0.78, 0.7, 0.18, 0.72, cu, 0.06);
+      this._rbox(g, cx - 0.05, 0.42, cz + i * 0.78, 0.7, 0.18, 0.72, cu, 0.06, { surf: 'couchTop' });
       this._rbox(g, cx + 0.3, 0.66, cz + i * 0.78, 0.12, 0.42, 0.72, lib.fabric(0x8995a2), 0.06);
     }
     // throw pillows
@@ -508,7 +614,7 @@ export class Apartment {
 
     // Coffee table (wood top + legs).
     const woodT = lib.wood(0x7a5436, 0.4);
-    this._rbox(g, -2.6, 0.42, 2.4, 1.0, 0.06, 0.6, woodT, 0.02, { col: 'coffeeTable' });
+    this._rbox(g, -2.6, 0.42, 2.4, 1.0, 0.06, 0.6, woodT, 0.02, { col: 'coffeeTable', surf: 'coffeeTableTop' });
     for (const sx of [-0.42, 0.42]) {
       for (const sz of [-0.24, 0.24]) this._box(g, -2.6 + sx, 0.21, 2.4 + sz, 0.06, 0.42, 0.06, woodT, { col: 'coffeeTable' });
     }
@@ -667,9 +773,9 @@ export class Apartment {
     const runMinX = L.bedDivX + 0.1;
     const runMaxX = L.bathDivX - 0.1;
 
-    // base cabinets run (one box) + counter slab on top.
+    // base cabinets run (one box) + counter slab on top (the slab is standable).
     this._box(g, (runMinX + runMaxX) / 2, 0.45, cCenterZ, runMaxX - runMinX, 0.86, cDepth, cabinet, { col: 'kitchenCounter' });
-    this._box(g, (runMinX + runMaxX) / 2, counterY + 0.02, cCenterZ, runMaxX - runMinX + 0.04, 0.05, cDepth + 0.04, counterMat, { col: 'kitchenCounter' });
+    this._box(g, (runMinX + runMaxX) / 2, counterY + 0.02, cCenterZ, runMaxX - runMinX + 0.04, 0.05, cDepth + 0.04, counterMat, { col: 'kitchenCounter', surf: 'counterTop' });
     // toe kick
     this._box(g, (runMinX + runMaxX) / 2, 0.04, cFront - 0.05, runMaxX - runMinX, 0.08, 0.05, lib.paint(0x22282e, 0.9), { cast: false });
 
@@ -723,10 +829,12 @@ export class Apartment {
     const islX = 1.0;
     const islZ = -2.4;
     this._box(g, islX, 0.45, islZ, 1.9, 0.86, 0.85, cabinet, { col: 'kitchenIsland' });
-    this._box(g, islX, 0.92, islZ, 1.96, 0.06, 0.95, counterMat, { col: 'kitchenIsland' });
+    this._box(g, islX, 0.92, islZ, 1.96, 0.06, 0.95, counterMat, { col: 'kitchenIsland', surf: 'islandTop' });
     // waterfall overhang for stools on +Z side
     this._box(g, islX, 0.62, islZ + 0.5, 1.6, 0.4, 0.08, lib.paint(0x2a343d, 0.6), { cast: false });
-    for (const sx of [-0.5, 0.5]) this._buildStool(g, islX + sx, islZ + 0.78, 'kitchenIsland');
+    // Tag ONE stool's seat as the standable `stoolTop` surface (a single stool,
+    // not the merged pair) so "stand on the stool" targets one seat.
+    for (const sx of [-0.5, 0.5]) this._buildStool(g, islX + sx, islZ + 0.78, 'kitchenIsland', sx < 0 ? 'stoolTop' : null);
     // fruit bowl on the island
     this._cyl(g, islX - 0.4, 0.98, islZ, 0.16, 0.1, 0.1, lib.ceramic(0xe8e2d6));
     for (const [ax, az] of [[-0.05, 0], [0.05, 0.03], [0, -0.05]]) {
@@ -737,9 +845,9 @@ export class Apartment {
     }
   }
 
-  _buildStool(parent, x, z, col) {
+  _buildStool(parent, x, z, col, surf = null) {
     const lib = this.lib;
-    this._cyl(parent, x, 0.66, z, 0.17, 0.17, 0.06, lib.wood(0x7a5436, 0.45), { col });
+    this._cyl(parent, x, 0.66, z, 0.17, 0.17, 0.06, lib.wood(0x7a5436, 0.45), { col, surf });
     this._cyl(parent, x, 0.34, z, 0.03, 0.04, 0.6, lib.metal(0x2a2d31, 0.4, 0.8), { col });
     this._cyl(parent, x, 0.04, z, 0.18, 0.18, 0.03, lib.metal(0x2a2d31, 0.4, 0.8), { col });
   }
@@ -752,8 +860,8 @@ export class Apartment {
     const tz = -0.5;
     const woodT = lib.wood(0x8a5e3b, 0.4);
 
-    // table top + legs
-    this._rbox(g, tx, 0.74, tz, 1.5, 0.06, 0.9, woodT, 0.02, { col: 'diningTable' });
+    // table top + legs (the top is standable)
+    this._rbox(g, tx, 0.74, tz, 1.5, 0.06, 0.9, woodT, 0.02, { col: 'diningTable', surf: 'tableTop' });
     for (const sx of [-0.65, 0.65]) {
       for (const sz of [-0.36, 0.36]) this._box(g, tx + sx, 0.37, tz + sz, 0.08, 0.74, 0.08, woodT, { col: 'diningTable' });
     }
@@ -820,8 +928,8 @@ export class Apartment {
     this._rbox(g, bx, 0.65, backZ + 0.08, 1.74, 1.1, 0.12, lib.fabric(0x55606b), 0.04, { cast: false, col: 'bed' });
     // base
     this._box(g, bx, 0.28, -3.35, 1.7, 0.3, 2.1, frameMat, { col: 'bed' });
-    // mattress
-    this._rbox(g, bx, 0.56, -3.3, 1.62, 0.22, 1.96, lib.fabric(0xf2efe8), 0.06, { col: 'bed' });
+    // mattress (standable top)
+    this._rbox(g, bx, 0.56, -3.3, 1.62, 0.22, 1.96, lib.fabric(0xf2efe8), 0.06, { col: 'bed', surf: 'bedTop' });
     // duvet
     this._rbox(g, bx, 0.66, -3.05, 1.66, 0.14, 1.5, lib.fabric(0xb6c2cf), 0.08);
     // folded blanket at the foot
@@ -851,7 +959,7 @@ export class Apartment {
     // Desk + chair against the bedroom divider (x = bedDivX).
     const deskMat = lib.wood(0x8a6240, 0.4);
     const dx = L.bedDivX - 0.34;
-    this._box(g, dx, 0.73, -3.4, 0.55, 0.04, 1.2, deskMat, { col: 'desk' }); // top
+    this._box(g, dx, 0.73, -3.4, 0.55, 0.04, 1.2, deskMat, { col: 'desk', surf: 'deskTop' }); // top (standable)
     this._box(g, dx, 0.37, -2.85, 0.5, 0.72, 0.05, deskMat, { col: 'desk' }); // leg panel
     this._box(g, dx, 0.37, -3.95, 0.5, 0.72, 0.05, deskMat, { col: 'desk' });
     // desk lamp + laptop

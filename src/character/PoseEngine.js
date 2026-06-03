@@ -118,6 +118,8 @@ const POSE_REST_EPS_DEG = 2;
 // Cap the reported non-rest joints so the state stays bounded even for a complex
 // full-body pose (the most-deviated joints are kept first). A neutral body => {}.
 const POSE_REPORT_MAX = 24;
+// Cap the occupiable-surfaces list reported to the brain (keeps the state small).
+const SURFACE_REPORT_MAX = 32;
 // Cap the human-readable currentAction descriptor length (keeps the state small).
 const ACTION_DESC_MAX = 80;
 
@@ -128,7 +130,7 @@ const ACTION_DESC_MAX = 80;
 // body never floats at standing height with bent legs (the "sits in the air" bug).
 const STAND_HIP_Y = 0.95;
 const SIT_HIP_ABOVE_SEAT = 0.07; // pelvis rests slightly above the seat surface
-const LIE_RISE = 0.12; // body lies this far above the mattress top (resting on its back)
+const LIE_RISE = 0.125; // supine body rests this far above the support (MEASURED)
 const LIE_PITCH_DEG = -90; // root pitch (about X) that lays the upright body flat, face-up
 const POSTURE_LIE_DEG = 30; // |pitch| beyond this reads as "lying"
 const SETTLE_MS = 600; // smooth drop / lie-down + pose after ARRIVING at furniture
@@ -148,6 +150,111 @@ const LIE_POSE = {
   Spine: [0, 0, 0], Chest: [0, 0, 0], Neck: [0, 0, 0], Head: [0, 0, 0],
 };
 
+// =============================================================================
+// PHYSICAL POSTURE + GROUNDING
+// =============================================================================
+// Every posture obeys classical mechanics: the body's LOWEST contact rests
+// EXACTLY on its support surface — never a gap above it (levitation), never below
+// it (clipping). The support is the FLOOR (top y=0) by default, or a named
+// SURFACE's top when moveTo.target points at one.
+//
+// GROUNDING MODEL — root.y is derived from the posture + the support top:
+//   contact 'feet'   (stand/standOn): root.y = supportTop + FEET_RISE   (feet on top)
+//   contact 'pelvis' (sit on a seat): root.y = supportTop + SIT_HIP_ABOVE_SEAT
+//                                              - STAND_HIP_Y             (pelvis on seat)
+//   contact 'lowest' (everything else): root.y = supportTop + RISE[posture],
+//     where RISE = -(lowest body-point world Y measured at root.y=0 for that
+//     posture). That makes the lowest point land on supportTop for ANY pose, so
+//     it is impossible to float or clip. The RISE values below were MEASURED in
+//     the real engine (whole-body AABB min) and verified (lowest≈support,
+//     pelvis>support) for the mannequin (the precision reference body).
+//
+// Body tilt for lying is the root orientation (pitch about X, roll about Z),
+// composed in _writeRoot as Ry(face)·Rx(pitch)·Rz(roll) so back/front/side all
+// come out horizontal and correctly grounded.
+
+// feet-on-support rise. 0 keeps floor-standing at root.y=0 (the long-tested
+// value); the measured sole gap is ~4mm, below visual threshold.
+const FEET_RISE = 0;
+// Lying rises (root.y above the support top). MEASURED + verified in-engine
+// (whole-body AABB min lands on the support). Supine uses LIE_RISE (shared with
+// the bed settle, defined above).
+const LIE_FRONT_RISE = 0.115; // prone (face down, head turned to the cheek)
+const LIE_SIDE_RISE = 0.305; // on the side (curled, rests on the down shoulder/hip)
+// Floor-lowered rises (NEGATIVE: the root origin sits below the support plane so
+// the folded/kneeling body still rests its lowest contact exactly on the floor).
+const SITFLOOR_RISE = -0.37; // cross-legged seat
+const KNEEL_RISE = -0.305; // shins/knees on the floor
+const CROUCH_RISE = -0.425; // deep squat, feet flat
+
+// |pitch| OR |roll| beyond this reads as "lying" (used for posture state, the
+// furniture-soft collision exemption, and serialize()).
+const POSTURE_ROLL_DEG = 30;
+// root.y at or above this reads as "standing ON an elevated surface" — furniture
+// is made non-solid (like sit/lie) so the body rests on top instead of being
+// shoved off its footprint. Well above floor-standing (0) + walk bob (~0.035).
+const STAND_ON_Y_THRESH = 0.3;
+
+// Prone (face down): knees slightly bent so the pointed feet lift clear (the body
+// rests on its torso, not its toes); head turned flat to the side (cheek down).
+const LIE_FRONT_POSE = {
+  LeftUpLeg: [0, 0, 180], RightUpLeg: [0, 0, 180],
+  LeftLeg: [-22, 0, 0], RightLeg: [-22, 0, 0],
+  LeftFoot: [90, 0, 0], RightFoot: [90, 0, 0],
+  LeftUpperArm: [0, 0, 82], RightUpperArm: [0, 0, -82],
+  LeftForearm: [0, 0, 0], RightForearm: [0, 0, 0],
+  Spine: [0, 0, 0], Chest: [0, 0, 0], Neck: [0, 90, 0], Head: [0, 90, 0],
+};
+// On the side: gently curled (fetal-ish), arms resting along the body so nothing
+// splays below the down side (rests on the down shoulder/hip).
+const LIE_SIDE_POSE = {
+  LeftUpLeg: [22, 0, 180], RightUpLeg: [22, 0, 180],
+  LeftLeg: [38, 0, 0], RightLeg: [38, 0, 0],
+  LeftFoot: [90, 0, 0], RightFoot: [90, 0, 0],
+  LeftUpperArm: [0, 0, 82], RightUpperArm: [0, 0, -82],
+  LeftForearm: [0, 0, 35], RightForearm: [0, 0, -35],
+  Spine: [0, 0, 0], Chest: [0, 0, 0], Neck: [0, 0, 0], Head: [0, 0, 0],
+};
+// Cross-legged floor sit: thighs flexed DOWN-forward + out, shins folded in,
+// slight forward lean. (Grounding is guaranteed by RISE regardless of shape.)
+const SIT_FLOOR_POSE = {
+  LeftUpLeg: [118, 0, 32], RightUpLeg: [118, 0, -32],
+  LeftLeg: [115, 0, 0], RightLeg: [115, 0, 0],
+  LeftFoot: [80, 0, 0], RightFoot: [80, 0, 0],
+  Spine: [12, 0, 0], Chest: [6, 0, 0],
+};
+// Kneeling: thighs vertical, knees bent ~90 so the shins fold back onto the floor.
+const KNEEL_POSE = {
+  LeftUpLeg: [0, 0, 180], RightUpLeg: [0, 0, 180],
+  LeftLeg: [-95, 0, 0], RightLeg: [-95, 0, 0],
+  LeftFoot: [70, 0, 0], RightFoot: [70, 0, 0],
+  Spine: [0, 0, 0], Chest: [0, 0, 0],
+};
+// Crouch / squat: deep hip + knee flexion, torso leaned forward, feet flat.
+const CROUCH_POSE = {
+  LeftUpLeg: [115, 12, 0], RightUpLeg: [115, -12, 0],
+  LeftLeg: [125, 0, 0], RightLeg: [125, 0, 0],
+  LeftFoot: [70, 0, 0], RightFoot: [70, 0, 0],
+  Spine: [18, 0, 0], Chest: [10, 0, 0],
+};
+
+// The grounding contract for each posture. `pose` is a PARTIAL overlay applied on
+// top of REST (so transitions always start clean — no leftover from a prior
+// posture); `pitch`/`roll` are the root tilt (deg); `contact` selects the
+// grounding rule; `rise` feeds the 'feet'/'lowest' rule; `coarse` is the label
+// reported to the brain.
+const POSTURE_DEFS = {
+  stand: { pose: null, pitch: 0, roll: 0, contact: 'feet', rise: FEET_RISE, coarse: 'standing' },
+  standOn: { pose: null, pitch: 0, roll: 0, contact: 'feet', rise: FEET_RISE, coarse: 'standing' },
+  sit: { pose: SIT_POSE, pitch: 0, roll: 0, contact: 'pelvis', coarse: 'sitting' },
+  sitFloor: { pose: SIT_FLOOR_POSE, pitch: 0, roll: 0, contact: 'lowest', rise: SITFLOOR_RISE, coarse: 'sitting' },
+  kneel: { pose: KNEEL_POSE, pitch: 0, roll: 0, contact: 'lowest', rise: KNEEL_RISE, coarse: 'kneeling' },
+  crouch: { pose: CROUCH_POSE, pitch: 0, roll: 0, contact: 'lowest', rise: CROUCH_RISE, coarse: 'crouching' },
+  lieBack: { pose: LIE_POSE, pitch: LIE_PITCH_DEG, roll: 0, contact: 'lowest', rise: LIE_RISE, coarse: 'lying' },
+  lieFront: { pose: LIE_FRONT_POSE, pitch: 90, roll: 0, contact: 'lowest', rise: LIE_FRONT_RISE, coarse: 'lying' },
+  lieSide: { pose: LIE_SIDE_POSE, pitch: 0, roll: -90, contact: 'lowest', rise: LIE_SIDE_RISE, coarse: 'lying' },
+};
+
 // -----------------------------------------------------------------------------
 // scratch math objects (reused every frame to avoid per-frame allocation)
 // -----------------------------------------------------------------------------
@@ -160,6 +267,12 @@ const _qI = new THREE.Quaternion(); // identity (never mutated)
 const _AX = new THREE.Vector3(1, 0, 0);
 const _AY = new THREE.Vector3(0, 1, 0);
 const _AZ = new THREE.Vector3(0, 0, 1);
+
+// Root-orientation scratch: the whole-body world rotation is composed as
+// Ry(faceDeg)·Rx(pitchDeg)·Rz(rollDeg) (yaw, then tilt forward/back, then roll
+// onto a side) — see _writeRoot. Kept separate from the limb-overlay scratch.
+const _qRoot = new THREE.Quaternion();
+const _qRootT = new THREE.Quaternion();
 
 // Body-frame world orientation of the shoulders (Chest is world-aligned at rest,
 // shoulders rest at Rz(+/-90)). Used to express an arm swing about the BODY's
@@ -292,6 +405,10 @@ export class PoseEngine {
   constructor(character, locations, opts = {}) {
     this.character = character;
     this.locations = locations || {};
+    // Occupiable SURFACES (stand/sit/lie tops) the apartment measured off its
+    // meshes. Used to GROUND postures on an elevated support (e.g. standOn the
+    // table) and reported to the brain so it knows what it can stand/sit/lie on.
+    this.surfaces = Array.isArray(opts.surfaces) ? opts.surfaces : [];
 
     // --- collision + navigation model -------------------------------------
     // Solid obstacles (walls with doorway gaps + furniture footprints). When the
@@ -341,10 +458,11 @@ export class PoseEngine {
     this._poseDuration = 0; // ms
     this._poseElapsed = 0; // ms
 
-    // Root transform (world placement of the whole character). `pitchDeg` is a
-    // rotation about X used ONLY to lay the body flat for lying down; it stays 0
-    // for standing/sitting/walking.
-    this.root = { x: 0, y: 0, z: 0, faceDeg: 0, pitchDeg: 0 };
+    // Root transform (world placement of the whole character). `pitchDeg` (about
+    // X) and `rollDeg` (about Z) tilt the body for lying down (back/front/side);
+    // both stay 0 for standing/sitting/walking. `y` is GROUNDED per posture so the
+    // body always rests on its support.
+    this.root = { x: 0, y: 0, z: 0, faceDeg: 0, pitchDeg: 0, rollDeg: 0 };
     // Anti-tunnel bookkeeping for the per-frame constraint. `_prev*` is the body's
     // last COMMITTED (collision-resolved) XZ; `_prevDesired*` is the motion
     // source's last RAW target XZ. The constraint advances the committed position
@@ -392,6 +510,10 @@ export class PoseEngine {
     // the last named move target (so a walk reports "walking to <place>").
     this._currentAction = '';
     this._lastMoveTarget = null;
+    // The canonical posture the body is currently IN (one of protocol POSTURES),
+    // or null when it's in an ad-hoc pose. Drives the state summary + persistence
+    // so a reload (and the brain) knows e.g. "lying on the floor" vs "kneeling".
+    this._posture = null;
 
     // Push the initial rest pose to the rig.
     this._composeAndWrite();
@@ -410,15 +532,21 @@ export class PoseEngine {
       const duration = action.durationMs || DEFAULT_DURATION_MS;
 
       // Posture at the START of this command. Used to keep the per-frame collision
-      // constraint from shoving the body off a seat/bed when it stands up IN PLACE
-      // (without walking) — we treat that rise as "exiting furniture".
-      const wasSeated = (this.root.y || 0) <= SIT_Y_THRESH;
-      const wasLying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
+      // constraint from shoving the body off a seat/bed/elevated surface when it
+      // rises IN PLACE (without walking) — we treat that rise as "exiting furniture".
+      const wasSeated = this._isSeatedRoot();
+      const wasLying = this._isLyingRoot();
+      const wasElevated = this._isElevatedRoot();
 
-      // If we're walking to a sit/lie anchor, the seated/lying pose + body height
-      // must be applied ON ARRIVAL, not in place — applying them in place is what
-      // made the character pose seated at standing height ("sit in the air").
-      const settle = action.moveTo ? this._furnitureSettle(action.moveTo, action.pose) : null;
+      // Resolve a settle = the {root, pose, ...} that GROUNDS the body when it
+      // lands. A `posture` request grounds against its support (a named SURFACE via
+      // moveTo.target, else the floor); otherwise a moveTo onto a sit/lie anchor
+      // keeps the legacy furniture settle. Either way the grounded height + tilt +
+      // pose is applied ON ARRIVAL when walking (never in place — that is what made
+      // the body "sit/stand in the air"), or in place when there is no moveTo.
+      let settle = null;
+      if (action.posture) settle = this._postureSettle(action.posture, action.moveTo);
+      else if (action.moveTo) settle = this._furnitureSettle(action.moveTo, action.pose);
 
       // STATE MEMORY: remember a short descriptor of what we're now doing so the
       // brain can reason about "do that again" / continue from here. getStateSummary
@@ -446,14 +574,20 @@ export class PoseEngine {
       }
 
       // moveTo + root + pose now COEXIST. With a moveTo we walk first and stash an
-      // arrival transform/pose; a bare root (no moveTo) still tweens in place.
+      // arrival transform/pose; a bare posture/root (no moveTo) tweens in place.
       this._arrival = null;
       this._pendingMove = null; // a fresh command cancels any deferred move
       this._settling = false; // ...and cancels any in-progress furniture settle
+      const wasResting = wasSeated || wasLying || wasElevated;
+
       if (action.moveTo) {
-        // Build the ON-ARRIVAL transform/pose (settle onto furniture, or carry an
+        // Build the ON-ARRIVAL transform/pose (ground onto the support, or carry an
         // explicit root through to the destination) up front.
-        const ar = { duration: SETTLE_MS, settle: !!settle };
+        const ar = {
+          duration: SETTLE_MS,
+          settle: !!settle,
+          posture: action.posture || (settle ? settle.posture : null),
+        };
         if (settle) {
           ar.root = { ...settle.root };
           // Engine settle pose wins for correctness; let the brain add extras.
@@ -461,47 +595,67 @@ export class PoseEngine {
         }
         if (action.root) {
           // An explicit root rides along to arrival (e.g. x/z/faceDeg). But the
-          // ENGINE owns furniture height + tilt, so when settling we re-assert the
-          // seat/bed y + pitch — an emitted root.y can never float the body.
+          // ENGINE owns the grounded height + tilt, so when settling we re-assert
+          // the support's y + pitch + roll — an emitted root can never float/clip.
           ar.root = { ...(ar.root || {}), ...action.root };
           if (settle) {
             ar.root.y = settle.root.y;
             ar.root.pitchDeg = settle.root.pitchDeg;
+            ar.root.rollDeg = settle.root.rollDeg;
           }
         }
         if (ar.root && typeof ar.root.pitchDeg !== 'number') ar.root.pitchDeg = 0;
+        if (ar.root && typeof ar.root.rollDeg !== 'number') ar.root.rollDeg = 0;
         const arrival = ar.root || ar.pose ? ar : null;
 
-        // POSTURE STATE-MACHINE: never translate while seated or lying. If a move
-        // is requested in those postures, stand up FIRST (root.y->0, pitch->0,
-        // legs->rest over a short transition), and defer the walk until upright.
-        const seated = (this.root.y || 0) <= SIT_Y_THRESH;
-        const lying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
-        if (seated || lying) {
+        // The settled posture is set ON ARRIVAL; during the walk the live posture
+        // is "walking", so clear the memory now (no stale settled posture).
+        this._posture = null;
+
+        // POSTURE STATE-MACHINE: never translate while seated / lying / on a raised
+        // surface. If a move is requested in those postures, rise to standing on the
+        // FLOOR first (root.y->0, pitch/roll->0, body->rest), then defer the walk.
+        if (wasResting) {
           this._pendingMove = { moveTo: action.moveTo, settle: settle || null, arrival };
           this._beginStandUp(STANDUP_MS);
         } else {
           this._arrival = arrival; // set BEFORE beginMove (already-there reads it)
           this._beginMove(action.moveTo, settle || null);
         }
+      } else if (settle) {
+        // Posture WITHOUT a moveTo: GROUND it in place (on the floor) right here —
+        // grounded height + tilt + pose, keeping the current x/z.
+        this._applyPostureInPlace(settle, duration, action, wasResting);
+        this._posture = settle.posture;
       } else if (action.root) {
         this._walking = false;
         this._walkTarget = null;
         this._startRoot = { ...this.root };
         const target = { ...this.root, ...action.root };
-        // Pitch only ever leaves 0 when lying. An explicit root that doesn't ask
-        // for a pitch returns the body upright — so "get up" un-lies the body.
+        // Pitch/roll only leave 0 when lying. An explicit root that doesn't ask for
+        // a tilt returns the body upright — so "get up" un-lies the body.
         if (typeof action.root.pitchDeg !== 'number') target.pitchDeg = 0;
+        if (typeof action.root.rollDeg !== 'number') target.rollDeg = 0;
         this._targetRoot = target;
         this._rootDuration = duration;
         this._rootElapsed = 0;
-        // Standing up IN PLACE (not walking) from a seat/bed: keep furniture
+        // An ad-hoc root move that ends upright clears the named-posture memory;
+        // one that keeps a tilt (manual lie) leaves it as-is.
+        if (
+          Math.abs(target.pitchDeg || 0) <= POSTURE_LIE_DEG &&
+          Math.abs(target.rollDeg || 0) <= POSTURE_ROLL_DEG
+        ) {
+          this._posture = null;
+        }
+        // Rising IN PLACE (not walking) from a seat/bed/surface: keep furniture
         // non-solid until the body later steps clear, so the rising body is never
-        // shoved sideways out of the furniture it rested on (walls stay hard).
+        // shoved sideways out of what it rested on (walls stay hard).
         const standingUp =
-          (wasSeated || wasLying) &&
+          wasResting &&
           (target.y || 0) > SIT_Y_THRESH &&
-          Math.abs(target.pitchDeg || 0) <= POSTURE_LIE_DEG;
+          (target.y || 0) < STAND_ON_Y_THRESH &&
+          Math.abs(target.pitchDeg || 0) <= POSTURE_LIE_DEG &&
+          Math.abs(target.rollDeg || 0) <= POSTURE_ROLL_DEG;
         if (standingUp && !this._clearOfFurniture(target.x, target.z)) {
           this._exitingFurniture = true;
         }
@@ -547,18 +701,179 @@ export class PoseEngine {
       // Drop the pelvis onto the seat top (slightly above it), legs flexed 90/90.
       // x/z ride along so a redirected/fuzzy target still walks ONTO the seat.
       return {
-        root: { x: loc.x, z: loc.z, y: loc.seatHeight - STAND_HIP_Y + SIT_HIP_ABOVE_SEAT, faceDeg: face, pitchDeg: 0 },
+        root: { x: loc.x, z: loc.z, y: loc.seatHeight - STAND_HIP_Y + SIT_HIP_ABOVE_SEAT, faceDeg: face, pitchDeg: 0, rollDeg: 0 },
         pose: SIT_POSE,
+        kind: 'sit',
+        approach: APPROACH_DIST,
+        posture: 'sit',
       };
     }
     if (loc.kind === 'lie' && typeof loc.lieHeight === 'number') {
       // Lay the whole body flat (pitch -90) resting on top of the mattress.
       return {
-        root: { x: loc.x, z: loc.z, y: loc.lieHeight + LIE_RISE, faceDeg: face, pitchDeg: LIE_PITCH_DEG },
+        root: { x: loc.x, z: loc.z, y: loc.lieHeight + LIE_RISE, faceDeg: face, pitchDeg: LIE_PITCH_DEG, rollDeg: 0 },
         pose: LIE_POSE,
+        kind: 'lie',
+        approach: APPROACH_DIST,
+        posture: 'lieBack',
       };
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // posture grounding
+  // ---------------------------------------------------------------------------
+  /**
+   * Build the GROUNDED settle for a `posture`: the root transform (x/z + grounded
+   * y + tilt) and the pose. The SUPPORT is the FLOOR by default, or a SURFACE when
+   * `moveTo.target` names one (then the body grounds on that surface's top). The
+   * returned shape matches _furnitureSettle so the same walk/arrival/in-place
+   * machinery applies it (never floating, never clipping). Returns null for an
+   * unknown posture.
+   * @param {string} posture  one of protocol POSTURES
+   * @param {object|null} moveTo  the action's moveTo (may name a surface)
+   */
+  _postureSettle(posture, moveTo) {
+    const def = POSTURE_DEFS[posture];
+    if (!def) return null;
+
+    // SUPPORT: a named surface (its measured top) or the floor (top y=0).
+    let surf = null;
+    if (moveTo && moveTo.target) surf = this._resolveSurface(moveTo.target);
+    const supportTop = surf ? surf.topHeight : 0;
+    const onSurface = !!surf;
+
+    const y = this._groundRootY(def, supportTop);
+
+    // Where the body ends up in XZ + which way it faces:
+    //  - on a surface: the surface center + its facing (walk up, then step onto it)
+    //  - on the floor via a named place / coords: that destination
+    //  - on the floor in place (no moveTo): the current spot + current facing
+    let x = this.root.x;
+    let z = this.root.z;
+    let faceDeg = this.root.faceDeg;
+    if (onSurface) {
+      x = surf.x;
+      z = surf.z;
+      if (typeof surf.faceDeg === 'number') faceDeg = surf.faceDeg;
+    } else if (moveTo) {
+      const dest = this._resolveMoveDest(moveTo);
+      x = dest.x;
+      z = dest.z;
+      if (typeof dest.faceDeg === 'number') faceDeg = dest.faceDeg;
+      if (typeof moveTo.faceDeg === 'number') faceDeg = moveTo.faceDeg;
+    }
+
+    // Pose = REST (clean base so any prior posture clears) + the posture overlay.
+    const pose = clonePose(REST_POSE);
+    if (def.pose) for (const n of Object.keys(def.pose)) pose[n] = def.pose[n].slice();
+
+    return {
+      root: { x, z, y, faceDeg, pitchDeg: def.pitch, rollDeg: def.roll },
+      pose,
+      kind: onSurface ? surf.kind : 'floor',
+      surface: onSurface ? surf.name : null,
+      // Walk up to (and stop just OFF) an elevated/seat surface, then step on; a
+      // floor posture is grounded right at the destination (no off-approach).
+      approach: onSurface ? APPROACH_DIST : 0,
+      posture,
+    };
+  }
+
+  /**
+   * GROUNDING: the root.y that makes a posture's lowest contact rest exactly on
+   * its support top. `feet` -> feet on top; `pelvis` -> pelvis on a seat; `lowest`
+   * -> the posture's measured RISE lands its lowest body point on the support.
+   */
+  _groundRootY(def, supportTop) {
+    if (def.contact === 'pelvis') return supportTop + SIT_HIP_ABOVE_SEAT - STAND_HIP_Y;
+    return supportTop + (def.rise || 0);
+  }
+
+  /** Fuzzy-resolve a moveTo target string to one of the occupiable surfaces. */
+  _resolveSurface(targetStr) {
+    if (!this.surfaces || !this.surfaces.length) return null;
+    const want = normalizeTarget(targetStr);
+    if (!want) return null;
+    let best = null;
+    for (const s of this.surfaces) {
+      const norm = normalizeTarget(s.name);
+      if (!norm) continue;
+      if (norm === want) return s; // exact normalized match wins outright
+      if (want.includes(norm) || norm.includes(want)) {
+        if (!best || norm.length > best.norm.length) best = { s, norm };
+      }
+    }
+    return best ? best.s : null;
+  }
+
+  /**
+   * Apply a posture IN PLACE (no walk): tween the body to the grounded height +
+   * tilt + pose while keeping the current x/z. Furniture is non-solid during the
+   * transition (walls stay hard); rising to an upright posture inside a footprint
+   * is treated as exiting furniture so the body eases out cleanly.
+   */
+  _applyPostureInPlace(settle, duration, action, wasResting) {
+    this._seq = null;
+    this._walking = false;
+    this._walkTarget = null;
+    this._walkPath = null;
+
+    // Pose: reset to REST (so a prior posture fully clears), then overlay the
+    // posture pose + any brain extras. Tween from the current pose.
+    this._startPose = clonePose(this.currentPose);
+    this.targetPose = clonePose(REST_POSE);
+    const pose = { ...settle.pose, ...(action.pose || {}) };
+    for (const name of Object.keys(pose)) this.targetPose[name] = pose[name].slice();
+    this._poseDuration = Math.max(1, duration);
+    this._poseElapsed = 0;
+
+    // Root: keep x/z (in place); set the GROUNDED y + tilt + facing.
+    const r = settle.root;
+    this._startRoot = { ...this.root };
+    this._targetRoot = {
+      ...this.root,
+      y: r.y,
+      pitchDeg: r.pitchDeg,
+      rollDeg: r.rollDeg,
+      faceDeg: typeof r.faceDeg === 'number' ? r.faceDeg : this.root.faceDeg,
+    };
+    this._rootDuration = Math.max(1, duration);
+    this._rootElapsed = 0;
+
+    // Becoming upright (stand) vs settling low/onto something governs collision:
+    // an upright rise inside a footprint exits furniture; anything else keeps
+    // furniture soft until the settle finishes.
+    const becomingUpright =
+      (r.y || 0) > SIT_Y_THRESH &&
+      (r.y || 0) < STAND_ON_Y_THRESH &&
+      Math.abs(r.pitchDeg || 0) <= POSTURE_LIE_DEG &&
+      Math.abs(r.rollDeg || 0) <= POSTURE_ROLL_DEG;
+    if (becomingUpright) {
+      this._settling = false;
+      this._exitingFurniture = wasResting && !this._clearOfFurniture(this.root.x, this.root.z);
+    } else {
+      this._settling = true;
+    }
+  }
+
+  /** True if the body's root reads as seated (pelvis dropped onto a seat). */
+  _isSeatedRoot() {
+    return (this.root.y || 0) <= SIT_Y_THRESH;
+  }
+
+  /** True if the body is laid down (tilted on its back / front / side). */
+  _isLyingRoot() {
+    return (
+      Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG ||
+      Math.abs(this.root.rollDeg || 0) > POSTURE_ROLL_DEG
+    );
+  }
+
+  /** True if the body is standing ON a raised surface (root lifted well above 0). */
+  _isElevatedRoot() {
+    return (this.root.y || 0) >= STAND_ON_Y_THRESH;
   }
 
   /**
@@ -591,23 +906,26 @@ export class PoseEngine {
    * @param {object|null} settle  furniture settle { root, pose } | null
    */
   _beginMove(moveTo, settle) {
-    // Belt-and-braces: never start a walk laid flat or dropped low.
+    // Belt-and-braces: never start a walk laid flat, rolled, or dropped/raised.
     this.root.pitchDeg = 0;
-    if (this.root.y < 0) this.root.y = 0;
+    this.root.rollDeg = 0;
+    if (this.root.y < 0 || this.root.y >= STAND_ON_Y_THRESH) this.root.y = 0;
 
     // Resolve where to walk TO + the facing to settle on.
     let goalX;
     let goalZ;
     let faceDeg;
     if (settle && settle.root) {
-      // Walk to a clear point just OFF the seat (along its facing); the arrival
+      // Walk to a clear point just OFF the support (along its facing); the arrival
       // tween then settles the body ONTO it. Stopping adjacent keeps the approach
-      // collision-free, while the deliberate sit/lie is allowed onto the furniture.
+      // collision-free, while the deliberate settle is allowed onto the furniture.
+      // A floor posture uses approach 0 (grounded right at the destination).
       const seat = settle.root;
+      const approach = typeof settle.approach === 'number' ? settle.approach : APPROACH_DIST;
       faceDeg = typeof seat.faceDeg === 'number' ? seat.faceDeg : this.root.faceDeg;
       const fr = faceDeg * D2R; // 0deg=+Z, 90deg=+X
-      goalX = seat.x + Math.sin(fr) * APPROACH_DIST;
-      goalZ = seat.z + Math.cos(fr) * APPROACH_DIST;
+      goalX = seat.x + Math.sin(fr) * approach;
+      goalZ = seat.z + Math.cos(fr) * approach;
     } else {
       const dest = this._resolveMoveDest(moveTo);
       goalX = dest.x;
@@ -713,7 +1031,8 @@ export class PoseEngine {
     this._exitingFurniture = !this._clearOfFurniture(this.root.x, this.root.z);
 
     this._startRoot = { ...this.root };
-    this._targetRoot = { ...this.root, y: 0, pitchDeg: 0 }; // x/z unchanged: no slide
+    // x/z unchanged: no slide. Drop/rise to floor height + upright (no tilt).
+    this._targetRoot = { ...this.root, y: 0, pitchDeg: 0, rollDeg: 0 };
     this._rootDuration = Math.max(1, durationMs);
     this._rootElapsed = 0;
 
@@ -971,8 +1290,10 @@ export class PoseEngine {
         this._arrive(this._walkTarget ? this._walkTarget.faceDeg : undefined);
       } else if (stuck) {
         // Wedged (or budget exceeded): stop where we are. Skip any settle so the
-        // body never ends up "sitting" mid-floor; just face the desired heading.
+        // body never ends up "sitting"/"lying" mid-floor; just face the desired
+        // heading and report a plain standing posture (the settle never happened).
         this._arrival = null;
+        this._posture = null;
         this._arrive(this._walkTarget ? this._walkTarget.faceDeg : undefined);
       }
       return;
@@ -997,8 +1318,9 @@ export class PoseEngine {
     this.root.z = lerp(this._startRoot.z, this._targetRoot.z, e);
     this.root.faceDeg = lerpAngleDeg(this._startRoot.faceDeg, this._targetRoot.faceDeg, e);
     this.root.pitchDeg = lerpAngleDeg(this._startRoot.pitchDeg || 0, this._targetRoot.pitchDeg || 0, e);
+    this.root.rollDeg = lerpAngleDeg(this._startRoot.rollDeg || 0, this._targetRoot.rollDeg || 0, e);
     // When a root tween finishes: an in-progress settle is now resting (seated /
-    // lying keeps furniture non-solid from here), and any deferred walk starts.
+    // lying / elevated keeps furniture non-solid from here), and any deferred walk starts.
     if (this._rootElapsed >= this._rootDuration) {
       this._settling = false;
       this._maybeStartPending();
@@ -1013,15 +1335,21 @@ export class PoseEngine {
    *
    * WALLS are ALWAYS solid and are resolved LAST (furniture can never push the
    * body through a wall). FURNITURE is solid too, EXCEPT while the body is
-   * deliberately settling onto, resting on (seated / lying), or sliding out of a
-   * piece — then only walls are enforced, so sit/lie place the body correctly and
-   * are never shoved off. Stable: resolveCollision is idempotent on an already
-   * clear position, so this adds no jitter on top of the locomotion resolver.
+   * deliberately settling onto, resting on (seated / lying / standing on a raised
+   * surface), or sliding out of a piece — then only walls are enforced, so the
+   * body is placed correctly ON its support and is never shoved off. Stable:
+   * resolveCollision is idempotent on an already clear position, so this adds no
+   * jitter on top of the locomotion resolver.
    */
   _constrainRoot() {
-    const seated = (this.root.y || 0) <= SIT_Y_THRESH;
-    const lying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
-    const furnitureSoft = this._settling || this._exitingFurniture || seated || lying;
+    // Resting ON something (seat / bed / floor-lying / a raised surface it stands
+    // on) makes furniture non-solid so the body keeps its place on the support.
+    const furnitureSoft =
+      this._settling ||
+      this._exitingFurniture ||
+      this._isSeatedRoot() ||
+      this._isLyingRoot() ||
+      this._isElevatedRoot();
     const cols = furnitureSoft ? this._walls : this._collidersWallsLast;
 
     // INTENDED motion this frame = how far the motion source advanced its RAW
@@ -1101,12 +1429,14 @@ export class PoseEngine {
     const arr = this._arrival;
     this._arrival = null;
 
-    // A furniture settle (sit/lie) is allowed to move ONTO the piece: flag it so
-    // the per-frame constraint treats furniture as non-solid (walls stay hard)
+    // A settle (sit / lie / stand-on) is allowed to move ONTO the support: flag it
+    // so the per-frame constraint treats furniture as non-solid (walls stay hard)
     // until the settle tween finishes and the body is resting on it.
     this._settling = !!(arr && arr.settle);
 
     if (arr && (arr.root || arr.pose)) {
+      // Remember the posture we just GROUNDED into (lying / standOn / kneel / …).
+      if (arr.posture) this._posture = arr.posture;
       if (arr.pose) {
         this._seq = null;
         this._startPose = clonePose(this.currentPose);
@@ -1122,13 +1452,14 @@ export class PoseEngine {
       target.faceDeg =
         typeof r.faceDeg === 'number' ? r.faceDeg : typeof tf === 'number' ? tf : this.root.faceDeg;
       target.pitchDeg = typeof r.pitchDeg === 'number' ? r.pitchDeg : 0;
+      target.rollDeg = typeof r.rollDeg === 'number' ? r.rollDeg : 0;
       this._startRoot = { ...this.root };
       this._targetRoot = target;
       this._rootDuration = Math.max(1, arr.duration || ARRIVE_TURN_MS);
       this._rootElapsed = 0;
     } else if (typeof tf === 'number') {
       this._startRoot = { ...this.root };
-      this._targetRoot = { ...this.root, faceDeg: tf, pitchDeg: 0 };
+      this._targetRoot = { ...this.root, faceDeg: tf, pitchDeg: 0, rollDeg: 0 };
       this._rootDuration = ARRIVE_TURN_MS;
       this._rootElapsed = 0;
     }
@@ -1303,8 +1634,16 @@ export class PoseEngine {
       bob = WALK_BOB * (0.5 - 0.5 * Math.cos(this._walkPhase * 2)) * this._walkBlend;
     }
     o.position.set(this.root.x, this.root.y + bob, this.root.z);
-    // Pitch (about X) lays the body flat for lying; 0 for standing/sitting/walking.
-    o.rotation.set((this.root.pitchDeg || 0) * D2R, this.root.faceDeg * D2R, 0, 'XYZ');
+    // Whole-body orientation = Ry(face)·Rx(pitch)·Rz(roll): yaw to face, then tilt
+    // forward/back (pitch) to lie on the back/front, then roll (about the long
+    // axis) to lie on a side. pitch/roll are 0 for standing/sitting/walking, so
+    // this reduces to a plain facing yaw (identical to the previous behaviour).
+    _qRoot.setFromAxisAngle(_AY, this.root.faceDeg * D2R);
+    _qRootT.setFromAxisAngle(_AX, (this.root.pitchDeg || 0) * D2R);
+    _qRoot.multiply(_qRootT);
+    _qRootT.setFromAxisAngle(_AZ, (this.root.rollDeg || 0) * D2R);
+    _qRoot.multiply(_qRootT);
+    o.quaternion.copy(_qRoot);
   }
 
   // ---------------------------------------------------------------------------
@@ -1320,10 +1659,16 @@ export class PoseEngine {
    */
   getStateSummary() {
     const r2 = (n) => Math.round(n * 100) / 100;
-    let posture = 'standing';
+    // Coarse posture: the LIVE root wins for walking / lying (never stale); the
+    // remembered canonical posture refines the upright/lowered cases (kneeling,
+    // crouching, standing-on, sitting-on-floor); else derive from the root height.
+    const def = this._posture ? POSTURE_DEFS[this._posture] : null;
+    let posture;
     if (this._walking) posture = 'walking';
-    else if (Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG) posture = 'lying';
+    else if (this._isLyingRoot()) posture = 'lying';
+    else if (def && def.coarse !== 'lying') posture = def.coarse;
     else if (this.root.y <= -0.15) posture = 'sitting';
+    else posture = 'standing';
 
     // Compact furniture affordances so the brain knows what it can sit/lie on.
     const seats = [];
@@ -1333,6 +1678,15 @@ export class PoseEngine {
       if (!l) continue;
       if (l.kind === 'sit') seats.push(name);
       else if (l.kind === 'lie') beds.push(name);
+    }
+
+    // Occupiable SURFACES (names + kind + top height) so the brain knows exactly
+    // what it can stand-on / sit-on / lie-on, and how high each top is. Compact +
+    // capped so the state stays small.
+    const surfaces = [];
+    for (let i = 0; i < this.surfaces.length && i < SURFACE_REPORT_MAX; i++) {
+      const s = this.surfaces[i];
+      surfaces.push({ name: s.name, kind: s.kind, topHeight: s.topHeight });
     }
 
     // CURRENT POSE: every joint meaningfully off its REST value, with its ACTUAL
@@ -1358,6 +1712,9 @@ export class PoseEngine {
       lastSay: this._lastSay || undefined,
       locations: Object.keys(this.locations),
     };
+    // The precise canonical posture (one of protocol POSTURES) when known — lets
+    // the brain reason about the exact pose it is in (e.g. lieSide vs lieBack).
+    if (this._posture) summary.postureName = this._posture;
     // Which room the body is currently standing in (a compact spatial hint).
     try {
       const rm = roomAt(this.root.x, this.root.z);
@@ -1367,6 +1724,7 @@ export class PoseEngine {
     }
     if (seats.length) summary.seats = seats;
     if (beds.length) summary.beds = beds;
+    if (surfaces.length) summary.surfaces = surfaces;
 
     return summary;
   }
@@ -1427,6 +1785,8 @@ export class PoseEngine {
       const b = this._nearestFurnitureName('lie');
       return b ? `lying on ${b}` : 'lying down';
     }
+    if (posture === 'kneeling') return 'kneeling';
+    if (posture === 'crouching') return 'crouching';
     const last = this._currentAction || this._lastSay || '';
     // Standing: a stale move verb (we have since arrived) reads better as a rest note.
     if (atRest && (!last || /^(walking|going|moving)\b/i.test(last))) return 'standing at rest';
@@ -1465,8 +1825,11 @@ export class PoseEngine {
     for (const [name, cur] of this._nonRestJoints()) {
       pose[name] = [r1(cur[0]), r1(cur[1]), r1(cur[2])];
     }
+    // Coarse posture label (back-compat). The exact physical state is fully
+    // captured by root (incl. pitch + roll) + the non-rest pose, so restore()
+    // reconstructs e.g. lying-on-the-floor regardless of this label.
     let posture = 'standing';
-    if (Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG) posture = 'lying';
+    if (this._isLyingRoot()) posture = 'lying';
     else if (this.root.y <= -0.15) posture = 'sitting';
     return {
       pose,
@@ -1476,8 +1839,12 @@ export class PoseEngine {
         z: r1(this.root.z),
         faceDeg: Math.round(this.root.faceDeg),
         pitchDeg: Math.round(this.root.pitchDeg || 0),
+        rollDeg: Math.round(this.root.rollDeg || 0),
       },
       posture,
+      // The canonical posture we are IN (one of protocol POSTURES) so a reload
+      // restores e.g. "lying on the floor" / "standing on the table" precisely.
+      postureName: this._posture || undefined,
     };
   }
 
@@ -1520,6 +1887,9 @@ export class PoseEngine {
       this.root.z = fin(rt.z) ? rt.z : this.root.z;
       this.root.faceDeg = fin(rt.faceDeg) ? rt.faceDeg : this.root.faceDeg;
       this.root.pitchDeg = fin(rt.pitchDeg) ? rt.pitchDeg : 0;
+      this.root.rollDeg = fin(rt.rollDeg) ? rt.rollDeg : 0;
+      // Canonical posture memory (validated against the known postures).
+      this._posture = POSTURE_DEFS[state.postureName] ? state.postureName : null;
 
       // 3) Cancel any in-flight motion so nothing fights the restore; hold the
       //    root tween at the restored transform.
@@ -1536,17 +1906,16 @@ export class PoseEngine {
       this._rootDuration = 0;
       this._rootElapsed = 0;
 
-      // 4) Collision/posture flags + anti-tunnel sync. A restored seat/bed pose is
-      //    left resting (the per-frame constraint already treats furniture as soft
-      //    while seated/lying); a restored standing pose that happens to overlap a
-      //    furniture footprint is allowed to ease out (walls stay hard). Syncing
-      //    _prev*/_prevDesired* to the restored spot makes the next frame's
-      //    intended motion zero, so the constraint never teleports/sweeps the body.
-      const seated = (this.root.y || 0) <= SIT_Y_THRESH;
-      const lying = Math.abs(this.root.pitchDeg || 0) > POSTURE_LIE_DEG;
+      // 4) Collision/posture flags + anti-tunnel sync. A restored resting pose
+      //    (seated / lying / standing on a surface) is left resting (the per-frame
+      //    constraint already treats furniture as soft then); a restored standing
+      //    pose that happens to overlap a furniture footprint is allowed to ease
+      //    out (walls stay hard). Syncing _prev*/_prevDesired* to the restored spot
+      //    makes the next frame's intended motion zero, so the constraint never
+      //    teleports/sweeps the body.
+      const resting = this._isSeatedRoot() || this._isLyingRoot() || this._isElevatedRoot();
       this._settling = false;
-      this._exitingFurniture =
-        !(seated || lying) && !this._clearOfFurniture(this.root.x, this.root.z);
+      this._exitingFurniture = !resting && !this._clearOfFurniture(this.root.x, this.root.z);
       this._prevX = this.root.x;
       this._prevZ = this.root.z;
       this._prevDesiredX = this.root.x;
