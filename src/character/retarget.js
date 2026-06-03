@@ -63,8 +63,81 @@ function buildCanonToGlb() {
 
 export const CANON_TO_GLB = buildCanonToGlb();
 
+// ---- canonical primary-child map (the bone's distal "pointing" direction) ---
+// A bone "points" toward ONE anatomical child (down the limb / up the spine),
+// even when it has several children (the Hips also parent both legs; the Chest
+// also parents both clavicles). Relying on the *geometrically longest* child to
+// infer a bone's axis is fragile: on some rigs (e.g. the Mixamo Xbot) a leg/
+// clavicle is longer than the spine/neck, so the rest-correction aligns the
+// WRONG axis to "up" and folds the torso forward (a bad hunch). This explicit,
+// anatomy-based map makes the axis model-independent.
+function buildCanonPrimaryChild() {
+  const m = {
+    Hips: 'Spine',
+    Spine: 'Chest',
+    Chest: 'Neck',
+    Neck: 'Head',
+  };
+  for (const side of ['Left', 'Right']) {
+    m[`${side}Shoulder`] = `${side}UpperArm`;
+    m[`${side}UpperArm`] = `${side}Forearm`;
+    m[`${side}Forearm`] = `${side}Hand`;
+    m[`${side}Hand`] = `${side}Middle1`; // palm points toward the middle finger
+    m[`${side}UpLeg`] = `${side}Leg`;
+    m[`${side}Leg`] = `${side}Foot`;
+    m[`${side}Foot`] = `${side}Toe`;
+    for (const key of ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky']) {
+      m[`${side}${key}1`] = `${side}${key}2`;
+      m[`${side}${key}2`] = `${side}${key}3`;
+    }
+  }
+  return m;
+}
+
+export const CANON_PRIMARY_CHILD = buildCanonPrimaryChild();
+
+// ---- canonical -> ACCEPTABLE GLB bone-name candidates (auto-detection) -----
+// Each canonical joint lists the bone-name suffixes we'll accept, most-specific
+// first. This makes dropping in an arbitrary humanoid GLB trivial: Mixamo
+// ("mixamorigLeftArm"), Ready Player Me (bare "LeftArm"), and many Blender/UE
+// exports ("LeftUpperArm", "LeftUpLeg"/"LeftUpperLeg", finger bones with or
+// without a "Hand" infix) all resolve. Matching is prefix-agnostic and
+// punctuation/case-insensitive (see buildBoneMap), so "mixamorig:" / "mixamorig"
+// / no-prefix all work. The default RPM/Mixamo names are first, so the proven
+// mapping for the bundled avatar is unchanged.
+function buildCanonCandidates() {
+  const c = {
+    Hips: ['Hips', 'Pelvis'],
+    Spine: ['Spine'],
+    Chest: ['Spine2', 'Chest', 'UpperChest', 'Spine1'], // Spine1 = last resort
+    Neck: ['Neck'],
+    Head: ['Head'],
+  };
+  for (const side of ['Left', 'Right']) {
+    c[`${side}Shoulder`] = [`${side}Shoulder`, `${side}Clavicle`];
+    c[`${side}UpperArm`] = [`${side}Arm`, `${side}UpperArm`, `${side}UpArm`];
+    c[`${side}Forearm`] = [`${side}ForeArm`, `${side}Forearm`, `${side}LowerArm`];
+    c[`${side}Hand`] = [`${side}Hand`, `${side}Wrist`];
+    c[`${side}UpLeg`] = [`${side}UpLeg`, `${side}UpperLeg`, `${side}Thigh`];
+    c[`${side}Leg`] = [`${side}Leg`, `${side}LowerLeg`, `${side}Calf`, `${side}Shin`];
+    c[`${side}Foot`] = [`${side}Foot`, `${side}Ankle`];
+    c[`${side}Toe`] = [`${side}ToeBase`, `${side}Toe`];
+    for (const key of ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky']) {
+      for (let s = 1; s <= 3; s++) {
+        c[`${side}${key}${s}`] = [`${side}Hand${key}${s}`, `${side}${key}${s}`];
+      }
+    }
+  }
+  return c;
+}
+
+export const CANON_CANDIDATES = buildCanonCandidates();
+
 /** Strip a rig prefix like "mixamorig:" / "mixamorig9:" -> bare bone name. */
 const strip = (name) => (name && name.includes(':') ? name.split(':').pop() : name);
+
+/** Normalize a bone name for matching: drop prefix, lowercase, strip non-alnum. */
+const norm = (name) => strip(name).toLowerCase().replace(/[^a-z0-9]/g, '');
 
 /**
  * Resolve canonical joint names to the actual GLB bones under `root`.
@@ -76,21 +149,40 @@ export function buildBoneMap(root) {
   root.traverse((o) => { if (o.isBone) bones.push(o); });
   if (bones.length === 0) root.traverse((o) => { if (o.isObject3D && o !== root) bones.push(o); });
 
-  const byStrip = new Map();
+  // Normalized lookup (prefix/punctuation/case-insensitive); first bone wins.
+  const byNorm = new Map();
   for (const b of bones) {
-    const k = strip(b.name);
-    if (k && !byStrip.has(k)) byStrip.set(k, b);
+    const k = norm(b.name);
+    if (k && !byNorm.has(k)) byNorm.set(k, b);
   }
 
   const sampleName = bones[0]?.name || '';
-  const prefix = sampleName.includes(':') ? `${sampleName.split(':')[0]}:` : '';
+  const prefix = sampleName.includes(':')
+    ? `${sampleName.split(':')[0]}:`
+    : (/^mixamorig/i.test(sampleName) ? 'mixamorig' : '');
 
   const boneMap = {};
+  const used = new Set();
+  const candidates = Object.entries(CANON_CANDIDATES);
+
+  // Pass 1: EXACT normalized match (most reliable; avoids Leg/UpLeg collisions).
+  for (const [canon, names] of candidates) {
+    for (const n of names) {
+      const b = byNorm.get(norm(n));
+      if (b && !used.has(b.uuid)) { boneMap[canon] = b; used.add(b.uuid); break; }
+    }
+  }
+  // Pass 2: suffix match for anything still unresolved (side-prefixed, so safe).
   const missing = [];
-  for (const [canon, suffix] of Object.entries(CANON_TO_GLB)) {
-    let bone = byStrip.get(suffix);
-    if (!bone) bone = bones.find((b) => b.name.endsWith(suffix));
-    if (bone) boneMap[canon] = bone; else missing.push(canon);
+  for (const [canon, names] of candidates) {
+    if (boneMap[canon]) continue;
+    let found = null;
+    for (const n of names) {
+      const want = norm(n);
+      found = bones.find((b) => !used.has(b.uuid) && norm(b.name).endsWith(want));
+      if (found) break;
+    }
+    if (found) { boneMap[canon] = found; used.add(found.uuid); } else missing.push(canon);
   }
 
   const has = (n) => !!boneMap[n];
@@ -178,7 +270,10 @@ export class HumanRetargeter {
     this._e = new THREE.Euler();
     this._qScratch = new THREE.Quaternion();
 
-    // bind locals + per-bone child axis (mapped bones only)
+    // bind locals + per-bone child axis (mapped bones only). World matrices must
+    // be current (bind pose) so _boneAxisLocal can read child world positions
+    // across unmapped intermediate bones.
+    this.object3D.updateWorldMatrix(true, true);
     this._bindLocal = new Map();
     this._axisLocal = new Map();
     for (const b of this._order) this._bindLocal.set(b.uuid, b.quaternion.clone());
@@ -187,12 +282,14 @@ export class HumanRetargeter {
       if (canon) this._axisLocal.set(b.uuid, this._boneAxisLocal(b, canon));
     }
 
-    // canonical REST world quats (+ inverses) and posed scratch map
+    // canonical REST world quats (+ inverses), REST positions, and posed scratch.
     this._restCanonW = new Map();
     this._restCanonInv = new Map();
+    this._restCanonPos = new Map();
     this._posedW = new Map();
     this._fkInto(REST_POSE, this._restCanonW);
     for (const [n, q] of this._restCanonW) this._restCanonInv.set(n, q.clone().invert());
+    this._computeRestCanonPositions();
 
     // external (non-bone) parent world quats, in object3D-local space
     this._externParentW = new Map();
@@ -213,25 +310,55 @@ export class HumanRetargeter {
     for (const c of node.children) this._collect(c);
   }
 
-  /** Representative child direction (bone-local) used to define the bone axis. */
+  /**
+   * The bone-LOCAL direction this bone "points" (toward its anatomical primary
+   * child). Uses the explicit CANON_PRIMARY_CHILD map so multi-child joints
+   * (Hips, Chest, Hand) are unambiguous, and reads the child's world position so
+   * it works even when the mapped child is a GRANDCHILD across unmapped bones
+   * (e.g. Spine -> Spine2 over a Spine1). Falls back to the longest direct child
+   * for leaves (Head / finger-tips / toes) or unmapped bones.
+   */
   _boneAxisLocal(bone, canonName) {
-    let child = null;
-    if (/Hand$/.test(canonName)) {
-      const side = canonName.startsWith('Left') ? 'Left' : 'Right';
-      const mid = this.boneMap[`${side}Middle1`];
-      if (mid && mid.parent === bone) child = mid;
+    const childCanon = CANON_PRIMARY_CHILD[canonName];
+    const childBone = childCanon ? this.boneMap[childCanon] : null;
+    if (childBone && childBone !== bone) {
+      const boneInv = new THREE.Matrix4().copy(bone.matrixWorld).invert();
+      const childLocal = childBone.getWorldPosition(new THREE.Vector3()).applyMatrix4(boneInv);
+      if (childLocal.lengthSq() > 1e-12) return childLocal.normalize();
     }
-    if (!child) {
-      let best = null;
-      let bestLen = -1;
-      for (const c of bone.children) {
-        const l = c.position.lengthSq();
-        if (l > bestLen) { bestLen = l; best = c; }
-      }
-      child = best;
+    let best = null;
+    let bestLen = -1;
+    for (const c of bone.children) {
+      const l = c.position.lengthSq();
+      if (l > bestLen) { bestLen = l; best = c; }
     }
-    if (child && child.position.lengthSq() > 1e-12) return child.position.clone().normalize();
+    if (best && best.position.lengthSq() > 1e-12) return best.position.clone().normalize();
     return new THREE.Vector3(0, 1, 0);
+  }
+
+  /** World positions (canonical space) of every canonical joint at REST. */
+  _computeRestCanonPositions() {
+    for (const j of JOINTS) {
+      const off = new THREE.Vector3().fromArray(j.offset);
+      const pn = PARENT_NAME.get(j.name);
+      if (pn) {
+        const pPos = this._restCanonPos.get(pn);
+        const pQ = this._restCanonW.get(pn);
+        this._restCanonPos.set(j.name, off.applyQuaternion(pQ).add(pPos));
+      } else {
+        this._restCanonPos.set(j.name, off);
+      }
+    }
+  }
+
+  /** Canonical REST world direction a bone points (toward its primary child). */
+  _canonRestDir(canon) {
+    const childCanon = CANON_PRIMARY_CHILD[canon];
+    if (childCanon && this._restCanonPos.has(childCanon) && this._restCanonPos.has(canon)) {
+      const d = this._restCanonPos.get(childCanon).clone().sub(this._restCanonPos.get(canon));
+      if (d.lengthSq() > 1e-12) return d.normalize();
+    }
+    return Y_AXIS.clone().applyQuaternion(this._restCanonW.get(canon)).normalize();
   }
 
   /** Forward kinematics: fill `out` (name->Quaternion world) for the given pose. */
@@ -277,7 +404,7 @@ export class HumanRetargeter {
       const canon = this._canonOf.get(b.uuid);
       if (canon && this._restCanonW.has(canon)) {
         const dirNow = this._axisLocal.get(b.uuid).clone().applyQuaternion(w0).normalize();
-        const dirWant = Y_AXIS.clone().applyQuaternion(this._restCanonW.get(canon)).normalize();
+        const dirWant = this._canonRestDir(canon);
         const swing = new THREE.Quaternion().setFromUnitVectors(dirNow, dirWant);
         this._restGlbW.set(b.uuid, swing.multiply(w0));
       } else {

@@ -11,8 +11,9 @@ Two switchable bodies share the exact same motion pipeline:
 
 - **Mannequin** (default) — a clean articulated artist's mannequin, generated
   directly from the canonical skeleton, so every joint is exact by construction.
-- **Realistic human** — a real rigged humanoid GLB (a Mixamo *Xbot*, with full
-  fingers + legs), driven by the *same* canonical poses via skeleton retargeting.
+- **Realistic human** — a photoreal, fully-clothed rigged humanoid GLB (a *Ready
+  Player Me* avatar with PBR skin/clothes and full fingers + legs), driven by the
+  *same* canonical poses via skeleton retargeting.
 
 ```
 voice / text ──▶ POST /api/command ──▶ brain (cursor-agent + LLM) ──▶ Action(JSON)
@@ -113,8 +114,11 @@ poses, so switching is instant and seamless.
   3 per hand). Exact by construction; the precision reference.
 - **Realistic human** — `public/models/human.glb`, mapped to the canonical rig and
   driven through `src/character/retarget.js` (rotation-only retargeting; auto
-  upright/facing alignment; scaled to ~1.8 m with feet on the floor). It is only
-  offered in the UI once it has loaded and is verified to have fingers + legs.
+  upright/facing alignment; scaled to ~1.8 m with feet on the floor). Each GLB
+  bone's "pointing" axis is taken from the **anatomical** primary child (down the
+  limb / up the spine), not the geometrically-longest child — so the neutral
+  stance is reliably upright on any rig (see *Posture* below). It is only offered
+  in the UI once it has loaded and is verified to have fingers + legs.
 
 **Drop in your own avatar:** replace `public/models/human.glb`, or point at any
 URL/path:
@@ -123,13 +127,33 @@ URL/path:
 CHARACTER_GLB=/models/my-avatar.glb npm run dev    # or set globalThis.CHARACTER_GLB
 ```
 
-Any humanoid GLB with a Mixamo / Ready Player Me–style skeleton (bones like
-`…Hips`, `…LeftArm`, `…LeftHandIndex1`, `…LeftUpLeg`; an optional `mixamorig:`
-prefix is handled) works. It must include **finger and leg bones** or it is
-rejected and the app stays mannequin-only.
+Bone names are **auto-detected** (`buildBoneMap` in `retarget.js`): matching is
+prefix-agnostic and case/punctuation-insensitive, so Mixamo (`mixamorigLeftArm`
+/ `mixamorig:LeftArm`), Ready Player Me (bare `LeftArm`), and many Blender/UE
+exports all resolve. Common synonyms are accepted too — `Arm`/`UpperArm`,
+`UpLeg`/`UpperLeg`/`Thigh`, `ForeArm`/`Forearm`/`LowerArm`, and finger bones with
+or without a `Hand` infix (`LeftHandIndex1` or `LeftIndex1`). The GLB must include
+**finger and leg bones** or it is rejected and the app stays mannequin-only.
+Untextured rigs are also given matte, non-metallic skin/cloth materials so they
+don't look like shiny plastic.
 
-> Note: the Ready Player Me CDN was unreachable when this build was assembled, so
-> a **Mixamo Xbot** is bundled as the default realistic human.
+> Note on the bundled avatar: Ready Player Me's live model CDN
+> (`models.readyplayer.me` / `api.readyplayer.me`) was **unreachable** when this
+> build was assembled — it returns `NXDOMAIN` even from public DNS-over-HTTPS
+> resolvers (Google / Cloudflare). The bundled human is therefore a genuine Ready
+> Player Me avatar mirrored in the three.js examples
+> (`examples/models/gltf/readyplayer.me.glb`), fetched over `raw.githubusercontent.com`.
+
+### Posture
+
+The neutral/idle stance matches the mannequin exactly (spine upright, head level,
+shoulders relaxed, arms hanging at the sides, feet flat at `y=0`, facing `+Z`).
+This is enforced by the anatomical bone-axis described above; an earlier build
+folded the human forward at the hips because a multi-child joint (the Hips parent
+both legs *and* the spine) had its axis inferred from the longest child (a leg),
+which the rest-correction then rotated to vertical. Retarget fidelity is validated
+numerically (bone-direction error vs. the canonical rig across every
+`CALIBRATION_POSE`) — see `scripts/glbtools/`.
 
 ## Motion skills
 
@@ -199,6 +223,7 @@ server/
   brain.js              think(): cursor-agent + deterministic fallback
   brainPrompt.js        builds the brain prompt
   skills.js             loads .cursor/skills/*/SKILL.md
-public/models/human.glb realistic-human asset (Mixamo Xbot)
+public/models/human.glb realistic-human asset (Ready Player Me avatar)
 scripts/                e2e.mjs (headless test) + test-brain.mjs
+  glbtools/             inspect.mjs / calibrate.mjs / shoot.mjs (rig + posture QA)
 ```
