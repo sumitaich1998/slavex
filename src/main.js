@@ -1,7 +1,15 @@
 // =============================================================================
 // main.js  —  entry point. Wires the whole end-to-end pipeline together:
-//   voice/text  ->  POST /api/command  ->  brain (cursor-agent)  ->  Action
-//               ->  PoseEngine.apply   ->  CharacterManager moves in the scene.
+//   input (voice/text)  ->  slave-agent brain  ->  Action
+//                       ->  PoseEngine.apply   ->  CharacterManager in the scene.
+//
+// The brain is now our OWN portable, BYO-key "slave-agent" (src/agent/*) — it runs
+// the LLM call DIRECTLY in the browser, or proxies through Express when the user
+// opts in (settings.useProxy). The proprietary cursor-agent is gone.
+//
+// This file is the INTEGRATION layer. Follow-up workers implement their MODULES
+// only — XRManager (src/xr), InputManager (src/input), SettingsScreen (src/ui) —
+// and should NOT need to edit main.js.
 // =============================================================================
 
 import * as THREE from 'three';
@@ -9,25 +17,28 @@ import { SceneManager } from './scene/SceneManager.js';
 import { Apartment } from './scene/Apartment.js';
 import { CharacterManager } from './character/CharacterManager.js';
 import { PoseEngine } from './character/PoseEngine.js';
-import { Voice } from './voice/Voice.js';
 import { Hud } from './ui/Hud.js';
 import * as rig from './character/rig.js';
 import { API_BASE, COMMAND_TIMEOUT_MS } from './config.js';
+
+// --- slave-agent brain (portable; browser + node) ----------------------------
+import { think } from './agent/agent.js';
+import { setSkillCatalog } from './agent/skills.js';
+import { loadSettings, saveSettings, isConfigured } from './agent/settings.js';
+
+// --- platform / XR / input scaffolding (interfaces; real impl is follow-up) ---
+import { XRManager } from './xr/XRManager.js';
+import { InputManager } from './input/InputManager.js';
+import { SettingsScreen } from './ui/SettingsScreen.js';
 
 const BODY_KEY = 'slavex.body';
 const DEFAULT_BODY = 'mannequin';
 
 // --- man state memory (persisted) --------------------------------------------
-// One blob holds the whole "where we left off": the body's pose + root + posture
-// (via PoseEngine.serialize), the active body, and a rolling history of recent
-// commands. Persisted (debounced) on each applied action and restored on load so
-// a refresh resumes exactly where it was. Bumped if the blob shape ever changes.
 const STATE_KEY = 'slavex.state';
 const STATE_VERSION = 1;
 const HISTORY_MAX = 6; // rolling memory of the last N commands (text + result)
 
-// Rolling memory of the most recent commands (text + a short result), sent to the
-// brain each turn so "do that again" / "undo" / "the other one" have context.
 let commandHistory = [];
 
 // --- scene / world -----------------------------------------------------------
@@ -40,25 +51,17 @@ const scene = new SceneManager(canvas);
 const apartment = new Apartment();
 scene.add(apartment.object3D);
 
-// CharacterManager owns one or more swappable bodies (mannequin / human) behind a
-// single Object3D. PoseEngine drives it exactly like the old single Character.
 const characterManager = new CharacterManager();
 scene.add(characterManager.object3D);
 
-// Drive the engine with the apartment's RUNTIME collider set (furniture footprints
-// measured off the actual meshes + LAYOUT-derived walls) so collision matches what
-// is drawn — and the per-frame constraint blocks ALL motion sources, not just walks.
-// `surfaces` are the measured occupiable tops (stand/sit/lie) so the engine can
-// GROUND postures on them (e.g. stand on the table) and report them to the brain.
 const poseEngine = new PoseEngine(characterManager, apartment.locations, {
   colliders: apartment.colliders,
   bounds: apartment.walkableBounds,
   surfaces: apartment.surfaces,
 });
 
-// Resume where we left off: restore the saved pose + root + history BEFORE the
-// render loop starts so the very first frame draws the persisted state (no flash
-// of the default rest pose). Corrupt/missing storage falls back to the defaults.
+// Resume where we left off BEFORE the render loop starts so the first frame draws
+// the persisted state (no flash of the default rest pose).
 restoreState();
 
 scene.start((dt) => {
@@ -73,31 +76,51 @@ if (boot) {
   setTimeout(() => boot.remove(), 700);
 }
 
-// --- HUD + voice -------------------------------------------------------------
+// --- BYO-key settings --------------------------------------------------------
+// The live settings object (provider/model/apiKey/baseURL/useProxy). Mutated by
+// the SettingsScreen; read on every command. NEVER log settings.apiKey.
+let settings = loadSettings();
+
+// --- skill catalog (browser): fetch the prebuilt bundle once -----------------
+// The browser can't read .cursor/skills/, so we fetch the generated skills.json
+// (scripts/build-skills.js) and install it as the in-memory catalog the prompt
+// builder reads. Non-blocking; the brain still works (fallback) before it lands.
+const catalogReady = loadSkillCatalog();
+
+async function loadSkillCatalog() {
+  try {
+    const base = (import.meta && import.meta.env && import.meta.env.BASE_URL) || '/';
+    const res = await fetch(`${base}skills.json`, { cache: 'force-cache' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const n = setSkillCatalog(Array.isArray(data) ? data : []).length;
+    console.log(`[slavex] loaded ${n} skills into the brain catalog`);
+    return n;
+  } catch (err) {
+    console.warn('[slavex] could not load skills.json — brain runs with an empty catalog', err);
+    setSkillCatalog([]);
+    return 0;
+  }
+}
+
+// --- HUD + unified input -----------------------------------------------------
 const savedBody = localStorage.getItem(BODY_KEY) || DEFAULT_BODY;
 
-const hud = new Hud({
-  onMicToggle: () => voice.toggle(),
-  onSubmit: (text) => {
-    hud.addLog('you', text);
-    runCommand(text);
-  },
-  onSelectBody: (which) => {
-    characterManager.setActive(which);
-    localStorage.setItem(BODY_KEY, which);
-    hud.setActiveBody(characterManager.getActive());
-    persistState(); // keep the man-state blob's `body` in sync with the selection
-  },
-});
+// `hud` is referenced by the input callbacks (which only fire after user action,
+// by which point it's assigned). Declared with `let` so input can close over it.
+let hud;
 
-const voice = new Voice({
-  onResult: (text) => {
-    hud.setTranscript(text, false);
+// InputManager unifies ALL command sources (voice + text now; VR controllers
+// later). Everything downstream listens to onCommand, so the input worker only
+// edits src/input/InputManager.js.
+const input = new InputManager({
+  onCommand: (text, meta) => {
+    if (meta && meta.source === 'voice') hud.setTranscript(text, false);
     hud.addLog('you', text);
     runCommand(text);
   },
   onInterim: (text) => hud.setTranscript(text, true),
-  onStateChange: (state, detail) => {
+  onVoiceStateChange: (state, detail) => {
     if (state === 'listening') {
       hud.setMicActive(true);
       hud.setStatus('listening…');
@@ -111,9 +134,50 @@ const voice = new Voice({
   },
 });
 
+hud = new Hud({
+  onMicToggle: () => input.toggleVoice(),
+  onSubmit: (text) => input.submitText(text),
+  onSelectBody: (which) => {
+    characterManager.setActive(which);
+    localStorage.setItem(BODY_KEY, which);
+    hud.setActiveBody(characterManager.getActive());
+    persistState();
+  },
+});
+
+// --- settings screen (first-run + reopenable) --------------------------------
+const settingsScreen = new SettingsScreen({
+  onSave: (saved) => {
+    settings = saved;
+    hud.addLog('sys', `Brain set: ${settings.provider}${settings.model ? ` · ${settings.model}` : ''}${settings.useProxy ? ' · via proxy' : ''}.`);
+    hud.setStatus('ready — tap the mic or type a command');
+  },
+  onSkip: () => {
+    hud.addLog('sys', 'Offline mode — using built-in motions. Open settings (⚙) to add an LLM key.');
+    hud.setStatus('offline mode — built-in motions only');
+  },
+});
+
+// Show on first run when nothing is configured (with a skip/offline option).
+if (!isConfigured(settings)) settingsScreen.show(settings);
+
+// --- platform: XR (VR / MR) --------------------------------------------------
+// XRManager owns all WebXR concerns (stub for now). main.js only gates the two
+// entry buttons on device support; the XR worker implements enter/exit.
+const xr = new XRManager(scene);
+const { vrBtn, mrBtn } = mountXrButtons();
+
+xr.init()
+  .then(({ vr, mr }) => {
+    vrBtn.hidden = !vr;
+    mrBtn.hidden = !mr;
+  })
+  .catch(() => {
+    vrBtn.hidden = true;
+    mrBtn.hidden = true;
+  });
+
 // --- body selection: persistence + availability ------------------------------
-// Reflect the saved choice immediately where possible (mannequin is always
-// available); the realistic human only becomes selectable once it has loaded.
 hud.setActiveBody(characterManager.getActive());
 
 (async () => {
@@ -128,8 +192,6 @@ hud.setActiveBody(characterManager.getActive());
   if (available.includes(savedBody) && savedBody !== characterManager.getActive()) {
     characterManager.setActive(savedBody);
   }
-  // Now that we know what's really usable, populate the selector (this reveals
-  // the 'human' option only when it's available) and reflect the active body.
   hud.setBodyOptions(characterManager.availableBodies(), characterManager.getActive());
 })();
 
@@ -137,7 +199,9 @@ hud.setActiveBody(characterManager.getActive());
 let inFlight = false;
 
 /**
- * Send a natural-language command to the brain and apply the returned Action.
+ * Send a natural-language command to the slave-agent brain and apply the Action.
+ * The brain runs in-browser (or proxies when settings.useProxy) and NEVER throws —
+ * it always returns a valid Action (deterministic fallback on any failure).
  * Exposed as window.runCommand for debugging/testing.
  * @param {string} text
  */
@@ -152,36 +216,31 @@ async function runCommand(text) {
   const timer = setTimeout(() => controller.abort(), COMMAND_TIMEOUT_MS);
 
   try {
-    // The state sent to the brain = the live body snapshot (exact current pose,
-    // currentAction, posture, …) PLUS the rolling history of recent commands, so
-    // relative/undo/repeat ("raise it higher", "do that again") have full context.
+    // Make sure the skill catalog has had a chance to load for direct LLM calls
+    // (cheap after the first await; the brain still works if it never arrives).
+    // catalogReady is always a Promise (loadSkillCatalog never returns falsy),
+    // so awaiting it directly is equivalent to the old `if (catalogReady)` guard.
+    await catalogReady;
+
+    // The state sent to the brain = the live body snapshot + the rolling history
+    // of recent commands, so relative/undo/repeat have full context.
     const state = { ...poseEngine.getStateSummary(), history: commandHistory.slice() };
-    const res = await fetch(`${API_BASE}/api/command`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: cmd, state }),
+
+    const action = await think(cmd, state, settings, {
+      apiBase: API_BASE,
       signal: controller.signal,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const action = data && data.action ? data.action : { durationMs: 800 };
 
     poseEngine.apply(action);
-    // Record this turn in the rolling history and persist the new state (debounced)
-    // so the memory survives a page reload and informs the next command.
     pushHistory(cmd, action);
     persistState();
     hud.addLog('man', action.say || '…');
     hud.setStatus('ready');
   } catch (err) {
+    // think() shouldn't throw, but guard the integration anyway.
     console.error('[runCommand]', err);
-    if (err?.name === 'AbortError') {
-      hud.addLog('sys', `command timed out after ${Math.round(COMMAND_TIMEOUT_MS / 1000)}s`);
-      hud.setStatus('timed out — the brain took too long');
-    } else {
-      hud.addLog('sys', `command failed: ${err?.message || err}`);
-      hud.setStatus('error — is the API server running? (npm run dev)');
-    }
+    hud.addLog('sys', `command failed: ${err?.message || err}`);
+    hud.setStatus('error — see console');
   } finally {
     clearTimeout(timer);
     hud.setThinking(false);
@@ -190,6 +249,54 @@ async function runCommand(text) {
 }
 
 window.runCommand = runCommand;
+
+// --- XR entry buttons (gated; call into XRManager) ----------------------------
+/** Minimal VR/MR button bar. The UI worker can restyle; logic stays here. */
+function mountXrButtons() {
+  const bar = document.createElement('div');
+  bar.className = 'slx-xr-bar';
+  bar.style.cssText = [
+    'position:fixed',
+    'right:16px',
+    'bottom:max(120px, calc(120px + env(safe-area-inset-bottom)))',
+    'z-index:11',
+    'display:flex',
+    'gap:8px',
+    'pointer-events:none',
+  ].join(';');
+
+  const mk = (label, title) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.title = title;
+    b.hidden = true;
+    b.style.cssText = [
+      'pointer-events:auto',
+      'padding:9px 14px',
+      'border-radius:999px',
+      'border:1px solid rgba(255,255,255,0.14)',
+      'background:rgba(17,20,31,0.72)',
+      'backdrop-filter:blur(14px)',
+      '-webkit-backdrop-filter:blur(14px)',
+      'color:#eef0f6',
+      'font:600 13px ui-sans-serif,system-ui,-apple-system,sans-serif',
+      'cursor:pointer',
+      'box-shadow:0 8px 24px rgba(0,0,0,0.35)',
+    ].join(';');
+    return b;
+  };
+
+  const vrBtn = mk('Enter VR', 'Enter immersive VR (Quest 3 / WebXR)');
+  const mrBtn = mk('Enter MR', 'Enter passthrough mixed reality (WebXR)');
+  vrBtn.addEventListener('click', () => xr.enterVR());
+  mrBtn.addEventListener('click', () => xr.enterMR());
+
+  bar.appendChild(vrBtn);
+  bar.appendChild(mrBtn);
+  document.body.appendChild(bar);
+  return { vrBtn, mrBtn };
+}
 
 // --- history + persistence helpers -------------------------------------------
 /** A short, human-readable summary of an applied Action (for the command history). */
@@ -210,13 +317,14 @@ function summarizeAction(action) {
 
 /** Append a turn to the rolling history, trimmed to the last HISTORY_MAX entries. */
 function pushHistory(cmd, action) {
+  // `cmd || ''` is defensive only: runCommand guards empty commands before
+  // calling, so the fallback arm is unreachable in practice.
+  /* v8 ignore next */
   commandHistory.push({ cmd: String(cmd || '').slice(0, 120), result: summarizeAction(action) });
   if (commandHistory.length > HISTORY_MAX) commandHistory = commandHistory.slice(-HISTORY_MAX);
 }
 
-// Debounced localStorage write of the whole man-state blob (pose + root + posture
-// + active body + history) so reloads resume where we left off without thrashing
-// storage on every keystroke/action.
+// Debounced localStorage write of the whole man-state blob.
 let persistTimer = null;
 function persistState() {
   if (persistTimer) clearTimeout(persistTimer);
@@ -232,18 +340,12 @@ function persistState() {
       };
       localStorage.setItem(STATE_KEY, JSON.stringify(blob));
     } catch (err) {
-      // Storage may be full or unavailable (private mode) — never break the app.
       console.warn('[persistState]', err);
     }
   }, 250);
 }
 
-/**
- * Restore the saved man-state on boot: the rolling history + the body's pose/root
- * (applied INSTANTLY via PoseEngine.restore). Guards against missing/corrupt/old
- * storage (returns false and leaves the defaults in place). Body selection keeps
- * using its own persisted key (handled below); the blob's `body` is informational.
- */
+/** Restore the saved man-state on boot (history + pose/root, applied instantly). */
 function restoreState() {
   let blob;
   try {
@@ -251,7 +353,7 @@ function restoreState() {
     if (!raw) return false;
     blob = JSON.parse(raw);
   } catch {
-    return false; // corrupt JSON — ignore and start fresh
+    return false;
   }
   if (!blob || typeof blob !== 'object' || blob.v !== STATE_VERSION) return false;
   try {
@@ -284,7 +386,7 @@ function resetState() {
 }
 
 // --- boot status -------------------------------------------------------------
-if (!voice.supported) {
+if (!input.voiceSupported) {
   hud.setStatus('voice not supported here — use the text box (Chrome recommended)');
 } else {
   hud.setStatus('ready — tap the mic or type a command');
@@ -294,17 +396,35 @@ hud.addLog(
   'Online. Try: "raise your right arm", "wave", "sit down", "walk to the kitchen". Tap ? for more.'
 );
 
-// Expose a few handles for debugging in the console. `resetState()` wipes the
-// persisted memory (pose + history) and `getHistory()` peeks at the rolling log.
+// --- debug / integration handles ---------------------------------------------
+// Existing keys are kept for tooling (e2e). NEW: agent, settings, xr, input.
 window.slavex = {
+  // scene / character / engine
   scene,
   apartment,
   characterManager,
   poseEngine,
-  voice,
   hud,
   THREE,
   rig,
+  // input + voice (voice kept for back-compat with older tooling)
+  input,
+  voice: input.voice,
+  // platform
+  xr,
+  // brain
+  agent: { think, reloadCatalog: loadSkillCatalog },
+  settings: {
+    get: () => settings,
+    set: (partial) => {
+      settings = saveSettings(partial);
+      return settings;
+    },
+    open: () => settingsScreen.show(settings),
+    isConfigured: () => isConfigured(settings),
+    screen: settingsScreen,
+  },
+  // state memory
   resetState,
   getHistory: () => commandHistory.slice(),
 };

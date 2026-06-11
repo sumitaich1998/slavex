@@ -44,7 +44,11 @@ export class SceneManager {
     this.camera.position.set(2.9, 1.62, 3.35);
 
     // --- renderer ------------------------------------------------------------
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    // `alpha: true` is REQUIRED for immersive-ar passthrough (the framebuffer needs
+    // an alpha channel so the Quest compositor can show the real room behind the
+    // man). It is invisible in 2D / VR because `scene.background` is opaque, so the
+    // desktop look is unchanged. XRManager flips renderer.xr.* on entering a session.
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h, false);
     this.renderer.shadowMap.enabled = true;
@@ -72,6 +76,15 @@ export class SceneManager {
     this._timer = new THREE.Timer();
     this._updateFn = null;
     this._raf = 0;
+    // --- XR render hook ------------------------------------------------------
+    // When an XR session is presenting, XRManager calls setXRRendering(true): the
+    // loop then renders the scene DIRECTLY (renderer.render) instead of through the
+    // EffectComposer, because post-processing passes do not work inside a WebXR
+    // session. `_xrFrameFn` (set via onXRFrame) is invoked with (dt, XRFrame) each
+    // frame WHILE presenting so XRManager can run hit-testing / controllers /
+    // locomotion against the live XRFrame. Both default off -> 2D path unchanged.
+    this._xrRendering = false;
+    this._xrFrameFn = null;
     this._onResize = () => this._resize();
     window.addEventListener('resize', this._onResize);
   }
@@ -174,23 +187,75 @@ export class SceneManager {
   /**
    * Start the render loop. updateFn receives dt in seconds each frame and is
    * called BEFORE controls.update()/render so game logic drives the frame.
-   * Renders through the EffectComposer.
+   *
+   * Uses renderer.setAnimationLoop (NOT requestAnimationFrame): this is REQUIRED
+   * for WebXR — once a session is presenting, three drives this same callback from
+   * the XRSession's frame loop and passes the live XRFrame. In 2D it behaves
+   * exactly like the old rAF loop and renders through the EffectComposer; in an XR
+   * session (setXRRendering(true)) it renders directly (composer bypass) and runs
+   * the XR per-frame hook.
    * @param {(dt:number)=>void} updateFn
    */
   start(updateFn) {
     this._updateFn = updateFn || null;
-    const tick = () => {
-      this._raf = requestAnimationFrame(tick);
+    this.renderer.setAnimationLoop((_time, frame) => {
       this._timer.update();
       const dt = Math.min(this._timer.getDelta(), 0.05); // clamp big stalls
+
+      // XR per-frame hook (hit-test, controllers, locomotion) — only while a real
+      // XRFrame exists. Runs BEFORE the game update so placement/locomotion is
+      // settled before the character/pose engine read positions this frame.
+      if (this._xrFrameFn && frame) {
+        try {
+          this._xrFrameFn(dt, frame);
+        } catch (err) {
+          console.warn('[SceneManager] XR frame hook threw:', err);
+        }
+      }
+
       if (this._updateFn) this._updateFn(dt);
-      this.controls.update();
-      this.composer.render(dt);
+
+      if (this._xrRendering) {
+        // Inside a WebXR session: render directly (EffectComposer can't be used).
+        // OrbitControls are inert here — the headset drives the camera.
+        this.renderer.render(this.scene, this.camera);
+      } else {
+        this.controls.update();
+        this.composer.render(dt);
+      }
+    });
+  }
+
+  /**
+   * Toggle direct (composer-bypassing) rendering for an active WebXR session.
+   * XRManager calls setXRRendering(true) on enter and (false) on exit. Keeping the
+   * flag here means the single render loop serves both 2D and XR with no duplicate
+   * loops. No-op for 2D when left false (the default).
+   * @param {boolean} on
+   */
+  setXRRendering(on) {
+    this._xrRendering = !!on;
+  }
+
+  /**
+   * Register a per-frame callback invoked with (dt, XRFrame) on every animation
+   * frame WHILE an XR session is presenting (when three supplies a live XRFrame).
+   * XRManager uses this for WebXR hit-testing, controller raycasts and locomotion.
+   * Pass null/omit to clear. Returns an unsubscribe fn.
+   * @param {((dt:number, frame:XRFrame)=>void)|null} fn
+   * @returns {() => void}
+   */
+  onXRFrame(fn) {
+    this._xrFrameFn = typeof fn === 'function' ? fn : null;
+    return () => {
+      if (this._xrFrameFn === fn) this._xrFrameFn = null;
     };
-    tick();
   }
 
   _resize() {
+    // While presenting, the XR compositor owns the drawing-buffer size; touching
+    // renderer/composer size here would fight it. Resume normal sizing on exit.
+    if (this.renderer.xr && this.renderer.xr.isPresenting) return;
     const { clientWidth: w, clientHeight: h } = this._size();
     if (w === 0 || h === 0) return;
     this.camera.aspect = w / h;
@@ -201,7 +266,7 @@ export class SceneManager {
   }
 
   dispose() {
-    cancelAnimationFrame(this._raf);
+    this.renderer.setAnimationLoop(null);
     window.removeEventListener('resize', this._onResize);
     this.controls.dispose();
     if (this.composer) this.composer.dispose();

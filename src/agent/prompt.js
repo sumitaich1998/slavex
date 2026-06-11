@@ -1,51 +1,44 @@
 // =============================================================================
-// brainPrompt.js  —  builds the prompt handed to cursor-agent (the "brain").
+// agent/prompt.js  —  PORTABLE prompt builder (browser AND node)
 // =============================================================================
-// The prompt teaches the model: its role, the rotation convention, the exact
-// joint names, the Action JSON schema, a few worked examples (from the locked
-// CALIBRATION_POSES), and the current body state. It must demand ONE minified
-// JSON object as output.
+// Ported from the old server-only `server/brainPrompt.js`. Same sections, same
+// Action schema, same "output ONE minified JSON" rule, same posture/surfaces
+// guidance and progressive-disclosure skill injection — but it takes the skill
+// catalog as INPUT (it never reads the filesystem) so it runs in the browser.
+//
+// It exposes:
+//   * buildSystemPrompt(state, skills)  — the full instruction block (role,
+//       convention, joints, schema, rules, examples, skills, locations, state).
+//   * buildMessages(text, state, skills) — OpenAI-style chat messages:
+//       [ {role:'system', content: <instructions>}, {role:'user', content: cmd} ].
+//   * buildPrompt(text, state, skills)   — the legacy single-string prompt
+//       (system block + the user command appended), kept for parity/testing.
+//   * buildSkillsSection(text, skills)   — exported so prompt size can be measured.
 // =============================================================================
 
-import { CONVENTION, JOINT_NAMES, CALIBRATION_POSES } from '../src/character/rig.js';
+import { CONVENTION, JOINT_NAMES, CALIBRATION_POSES } from '../character/rig.js';
 import {
-  loadSkills,
   selectSkills,
   expandSubskills,
   buildCatalog,
+  getSkillCatalog,
   ALWAYS_ON_SKILL,
 } from './skills.js';
 
 const j = (obj) => JSON.stringify(obj);
 
 // -----------------------------------------------------------------------------
-// Skills section — PROGRESSIVE DISCLOSURE (scales to 100+ skills)
+// Skills section — PROGRESSIVE DISCLOSURE (scales to 900+ skills). See skills.js.
+// We always show a bounded CATALOG of EVERY skill, then inject the FULL BODY of
+// only the few skills selectSkills() ranks highest for THIS command, PLUS the
+// ATOMIC subskills those composites declare. Bodies are capped by count AND a
+// total character budget; the catalog is bounded by skills.js#CATALOG_BUDGET.
 // -----------------------------------------------------------------------------
-// The prompt must stay bounded no matter how big the skill library grows, so we:
-//   * ALWAYS show a CATALOG of EVERY skill so the model knows the full vocabulary
-//     and can compose freely. The catalog ADAPTS to library size to stay bounded:
-//     with a small library each line carries a short description; as the library
-//     grows we drop to `name [category]`, then group names by category. Either
-//     way, EVERY skill is listed and the catalog never exceeds CATALOG_BUDGET.
-//   * Inject the FULL BODY of ONLY the few skills selectSkills() ranks highest for
-//     THIS command, PLUS the ATOMIC subskills those composites declare (COMPOSITION
-//     via `subskills:` — resolved by expandSubskills), so the brain sees both the
-//     high-level recipe and its building blocks. The whole injected set is capped by
-//     count AND a total character budget; extras are left to the catalog. This keeps
-//     the expensive part (bodies) constant-sized no matter how big the library gets.
 const MAX_PRIMARY_SKILLS = 5; // top-ranked composite/atomic bodies to inject first
 const MAX_BODY_SKILLS = 8; // HARD cap on TOTAL injected bodies (primaries + subskills + balance)
 const BODY_BUDGET = 9000; // ...AND a total injected-body character budget
-// The ALWAYS-ON catalog is built (and hard-bounded to CATALOG_BUDGET ≈ 6000) by
-// skills.js#buildCatalog — it owns library presentation and degrades gracefully
-// as the library grows to 900+. With a fixed prompt base (~8.5k), these caps keep
-// the whole prompt well under ~30k chars no matter how many skills exist: the
-// slow/expensive part is the bodies (hard-capped here), while the catalog stays
-// cheap and bounded too.
 
-/** Full injected body for a relevant skill, labelled with its category. A
- *  `subskill` is an atomic building block pulled in because a selected composite
- *  references it via `subskills:` — label it so the model sees the relationship. */
+/** Full injected body for a relevant skill, labelled with its category. */
 function renderBody(s, kind) {
   const cat = s.category ? ` [${s.category}]` : '';
   const tag = kind === 'subskill' ? ' (atomic building block)' : '';
@@ -53,31 +46,31 @@ function renderBody(s, kind) {
 }
 
 function truncateBody(text, max) {
+  // Defensive only: the sole call site already guards body.length > budget, so
+  // the early return is unreachable via any input (kept for future call sites).
+  /* v8 ignore next */
   if (text.length <= max) return text;
   return `${text.slice(0, Math.max(0, max - 16)).trimEnd()}\n… (truncated)`;
 }
 
-/** Build the SKILLS section: a full compact catalog + bounded relevant bodies.
- *  Exported so the prompt's size can be measured/bounded in tests (the catalog is
- *  capped by skills.js#CATALOG_BUDGET and the bodies by MAX_BODY_SKILLS/BODY_BUDGET,
- *  keeping the whole prompt < ~30k chars no matter how big the library grows). */
-export function buildSkillsSection(text) {
-  let all = [];
-  try {
-    all = loadSkills();
-  } catch {
-    all = [];
-  }
+/**
+ * Build the SKILLS section: a full compact catalog + bounded relevant bodies.
+ * @param {string} text   the user's command
+ * @param {Array<object>} skills  the in-memory library (defaults to the registry)
+ * @returns {string}
+ */
+export function buildSkillsSection(text, skills = getSkillCatalog()) {
+  const all = Array.isArray(skills) ? skills : [];
   if (!all.length) return '';
 
-  // Catalog: EVERY skill, adaptively compacted to stay bounded at 100+ skills.
+  // Catalog: EVERY skill, adaptively compacted to stay bounded at 900+ skills.
   const catalog = buildCatalog(all);
 
   // Bodies: the most relevant skills FIRST, then the ATOMIC subskills those
   // composites declare (composition) — all bounded by count AND character budget.
   let selected = [];
   try {
-    selected = selectSkills(text, { max: MAX_PRIMARY_SKILLS });
+    selected = selectSkills(all, text, { max: MAX_PRIMARY_SKILLS });
   } catch {
     selected = [];
   }
@@ -89,7 +82,7 @@ export function buildSkillsSection(text) {
   // composites (deduped; never re-including a primary or the always-on modifier).
   let subskillObjs = [];
   try {
-    subskillObjs = expandSubskills(primaries, {
+    subskillObjs = expandSubskills(all, primaries, {
       exclude: balance ? new Set([balance.name]) : undefined,
     });
   } catch {
@@ -102,10 +95,7 @@ export function buildSkillsSection(text) {
   let slots = MAX_BODY_SKILLS - (balance ? 1 : 0);
 
   // Ordering: the TOP match first, then the ATOMIC building blocks composed by the
-  // top COMPOSITE (so a command that selects several near-duplicate composites —
-  // e.g. five point-*/dance variants — still surfaces the primitives, not just
-  // variants), then the remaining primaries, then any other resolved subskills.
-  // All bounded by the count/char budget below.
+  // top COMPOSITE, then the remaining primaries, then any other resolved subskills.
   const topComposite = primaries.find((s) => s.subskills && s.subskills.length) || null;
   const topSubNames = new Set((topComposite && topComposite.subskills) || []);
   const topSubs = subskillObjs.filter((s) => topSubNames.has(s.name));
@@ -149,20 +139,12 @@ ${details}
 `;
 }
 
-/**
- * @param {string} text   the user's natural-language command
- * @param {object} state  compact body state from PoseEngine.getStateSummary()
- * @returns {string} the full prompt
- */
-export function buildPrompt(text, state) {
-  const locations = (state && Array.isArray(state.locations) && state.locations.length
-    ? state.locations
-    : ['center']
-  ).join(', ');
-
-  // Worked examples: command -> Action, derived from the locked calibration poses
-  // so the brain's outputs stay consistent with what the rig actually renders.
-  const examples = [
+// -----------------------------------------------------------------------------
+// Worked examples (command -> Action), derived from the locked calibration poses
+// so the brain's outputs stay consistent with what the rig actually renders.
+// -----------------------------------------------------------------------------
+function workedExamples() {
+  return [
     {
       cmd: 'stand in a T-pose',
       action: { durationMs: 800, pose: CALIBRATION_POSES.tpose },
@@ -224,9 +206,7 @@ export function buildPrompt(text, state) {
     },
     {
       // RELATIVE / INCREMENTAL edit — READ state.pose and adjust from the CURRENT
-      // angle, don't reset from scratch. Here the right arm is already part-way up
-      // (RightUpperArm z=60, heading toward the +90 overhead), so "raise it higher"
-      // INCREASES that one joint's angle; emit only the joint that changes.
+      // angle, don't reset from scratch.
       cmd: 'raise it higher (state.pose has RightUpperArm:[0,0,60])',
       action: { durationMs: 600, pose: { RightUpperArm: [0, 0, 85] }, say: 'Higher!' },
     },
@@ -237,8 +217,25 @@ export function buildPrompt(text, state) {
       action: { durationMs: 600, pose: { LeftUpperArm: [0, 0, -85] }, say: 'Both up!' },
     },
   ];
+}
 
-  const exampleText = examples.map((e) => `- "${e.cmd}"\n  ${j(e.action)}`).join('\n');
+/**
+ * Build the SYSTEM prompt: every instruction the brain needs EXCEPT the specific
+ * user command (which is the user turn in buildMessages). Includes the live body
+ * state so relative/incremental/undo commands have full context. `text` is used
+ * ONLY to select the relevant skill bodies (progressive disclosure).
+ * @param {string} text   the user's command (used for skill selection)
+ * @param {object} state  compact body state from PoseEngine.getStateSummary()
+ * @param {Array<object>} skills  the in-memory library (defaults to the registry)
+ * @returns {string}
+ */
+export function buildSystemPrompt(text, state, skills = getSkillCatalog()) {
+  const locations = (state && Array.isArray(state.locations) && state.locations.length
+    ? state.locations
+    : ['center']
+  ).join(', ');
+
+  const exampleText = workedExamples().map((e) => `- "${e.cmd}"\n  ${j(e.action)}`).join('\n');
 
   return `You are the MOTOR CORTEX (the "brain") of a 3D humanoid character in a browser game.
 Translate the user's natural-language command into a SINGLE strict JSON "Action" that poses and/or moves the body.
@@ -292,11 +289,42 @@ RULES:
 
 WORKED EXAMPLES (command -> Action):
 ${exampleText}
-${buildSkillsSection(text)}
+${buildSkillsSection(text, skills)}
 AVAILABLE LOCATIONS: ${locations}
 
 CURRENT BODY STATE — your live working memory; READ IT before answering relative/incremental/undo/repeat commands. Fields: "pose" = the EXACT current LOCAL euler angles (deg) of every NON-REST joint (joints not listed are at REST); "atRest" = true when fully neutral; "currentAction" = what you are doing now; "history" = your last few commands as {cmd,result} (oldest first); "posture" = the CURRENT posture (stand/standOn/sit/sitFloor/kneel/crouch/lieBack/lieFront/lieSide); "surfaces" = the occupiable surfaces you can stand on / sit on / lie on, each {name,kind:'stand'|'sit'|'lie',topHeight,x,z}; plus "position"{x,z}, "faceDeg", "room", "seats"/"beds", "lastSay":
 ${j(state || {})}
+
+Respond with ONLY the JSON Action object.`;
+}
+
+/**
+ * OpenAI-style chat messages: a system turn (instructions + state) and a user
+ * turn (the raw command). This is what callLLM() consumes.
+ * @param {string} text   the user's command
+ * @param {object} state  compact body state
+ * @param {Array<object>} skills  the in-memory library (defaults to the registry)
+ * @returns {Array<{role:string, content:string}>}
+ */
+export function buildMessages(text, state, skills = getSkillCatalog()) {
+  const system = buildSystemPrompt(text, state, skills);
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: `USER COMMAND: "${String(text || '').replace(/"/g, "'")}"` },
+  ];
+}
+
+/**
+ * Legacy single-string prompt (system block + the user command appended). Kept so
+ * any single-prompt consumer/test sees the exact original layout.
+ * @param {string} text
+ * @param {object} state
+ * @param {Array<object>} skills
+ * @returns {string}
+ */
+export function buildPrompt(text, state, skills = getSkillCatalog()) {
+  const system = buildSystemPrompt(text, state, skills);
+  return `${system}
 
 USER COMMAND: "${String(text || '').replace(/"/g, "'")}"
 

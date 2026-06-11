@@ -1,22 +1,60 @@
 {
   "name": "slavex",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Voice-controlled 3D humanoid in an apartment. The man's brain is the cursor-agent CLI.",
+  "description": "Voice/text-controlled 3D humanoid in an apartment, with VR + mixed reality on Quest 3 (WebXR). Open-source, provider-agnostic BYO-key LLM brain (slave-agent) that runs in the browser and Node.",
+  "author": "Sumit Aich <aich.1998@gmail.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/sumitaich1998/slavex#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sumitaich1998/slavex.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sumitaich1998/slavex/issues"
+  },
+  "keywords": [
+    "three.js",
+    "webgl",
+    "3d",
+    "game",
+    "voice-control",
+    "speech-recognition",
+    "llm",
+    "ai-agent",
+    "cursor",
+    "cursor-agent",
+    "agent-skills",
+    "humanoid",
+    "character-animation",
+    "web-speech-api"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
+    "predev": "node scripts/build-skills.js",
     "dev": "concurrently -k \"vite\" \"node server/index.js\"",
-    "build": "vite build",
+    "build:skills": "node scripts/build-skills.js",
+    "build": "node scripts/build-skills.js && vite build",
     "start": "NODE_ENV=production node server/index.js",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
     "express": "^5.2.1",
     "three": "^0.184.0"
   },
   "devDependencies": {
+    "@vitest/coverage-v8": "^4.1.8",
     "concurrently": "^10.0.3",
+    "jsdom": "^29.1.1",
     "playwright": "^1.60.0",
-    "vite": "^8.0.16"
+    "supertest": "^7.2.2",
+    "vite": "^8.0.16",
+    "vitest": "^4.1.8"
   }
 }

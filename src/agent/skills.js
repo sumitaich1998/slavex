@@ -1,107 +1,27 @@
 // =============================================================================
-// skills.js  —  loads project-scoped human-motion Skills (agentskills.io format)
+// agent/skills.js  —  PORTABLE skill catalog + selection (browser AND node)
 // =============================================================================
-// Skills are the brain's MOTION LIBRARY. Each one lives at
-// `.cursor/skills/<name>/SKILL.md` and teaches the brain how to pose/move one
-// part of the body (or a whole behaviour) in the rig's exact joint convention.
+// This is the brain's MOTION LIBRARY logic, ported from the old server-only
+// `server/skills.js` so it runs UNCHANGED in the browser (Quest 3 WebXR) and in
+// Node (the PC proxy). The key difference: this module is PURE — it never reads
+// the filesystem. It operates on an IN-MEMORY array of skill objects:
 //
-// This module is built to SCALE: a library of 100+ skills must make the brain
-// MORE accurate without making it SLOWER. We achieve that with "progressive
-// disclosure" (see brainPrompt.js): we always show the model a cheap one-line
-// CATALOG of every skill, but inject the FULL body of only the few skills that
-// score highest for the current command. `loadSkills()` reads + caches the
-// library; `selectSkills(text)` ranks it. Neither ever throws.
+//   { name, description, category, disableModelInvocation, triggers[],
+//     subskills[], body }
 //
-// -----------------------------------------------------------------------------
-// SKILL TEMPLATE / STANDARD  (every skill — old and new — MUST follow this)
-// -----------------------------------------------------------------------------
-// A skill is a folder `.cursor/skills/<name>/` containing one `SKILL.md`:
+// Where that array comes from is the host's job:
+//   * Browser: fetch a prebuilt `skills.json` (see scripts/build-skills.js) and
+//     call setSkillCatalog(arr).
+//   * Node:    read `.cursor/skills/<name>/SKILL.md` from disk (see
+//     server/skillsFs.js), parse with parseSkill() here, call setSkillCatalog().
 //
-//   ---
-//   name: <lowercase-hyphenated id; MUST match the folder name>   # e.g. move-arm, jumping-jacks
-//   description: >
-//     Third-person "WHAT it does + WHEN to use it", packed with the trigger
-//     words/synonyms a user might say. This is the text the selector scores and
-//     the line shown in the catalog, so make it specific and keyword-rich.
-//   category: <ONE of: locomotion, furniture, gesture, upper-body, lower-body,
-//              head, torso, action, sport, dance, exercise, emotive, posture>
-//   disable-model-invocation: true   # our prompt injects skills explicitly and
-//                                    # boundedly; this stops cursor-agent from
-//                                    # auto-loading EVERY skill (which would bloat
-//                                    # and slow the prompt). Our catalog/bodies are
-//                                    # authoritative.
-//   # triggers: roundhouse, snap kick, front kick   # OPTIONAL extra trigger words
-//   #                                                # (comma-separated) to sharpen
-//   #                                                # selection beyond the description.
-//   # subskills: [move-arm, move-torso]             # OPTIONAL composition: the ATOMIC
-//   #                                                # primitives this COMPOSITE skill is
-//   #                                                # built from. When this skill is
-//   #                                                # injected, the loader also pulls in
-//   #                                                # these atomics' bodies (deduped,
-//   #                                                # bounded) so the brain sees the
-//   #                                                # building blocks. See MODULAR STANDARD.
-//   ---
-//
-//   # <name>
-//
-//   <1-3 sentences: which EXACT rig joints this uses and the angle convention
-//   (ABSOLUTE local euler degrees [x,y,z], applied XYZ). Keep it concise.>
-//
-//   ## Recipes / Worked Actions
-//   - "<example command>" -> {"durationMs":700,"pose":{"<Joint>":[x,y,z]}}
-//   ...one or more MINIFIED-JSON example Actions using real joint names...
-//
-//   ## Limits & posture
-//   <joint ranges; defer the cross-cutting checks to balance-and-posture>
-//
-// Notes:
-//   * Keep the BODY concise — it's only injected when the skill is most relevant,
-//     and there is a global injected-body budget. Front-load the exact joint
-//     names and a couple of copy-pasteable example Actions.
-//   * The same template is documented for authors in `.cursor/skills/README.md`.
+// The selection/catalog algorithms (progressive disclosure) are identical to the
+// original so prompt quality is unchanged. See prompt.js for how they're injected.
+// Nothing here throws.
 // =============================================================================
-//
-// -----------------------------------------------------------------------------
-// MODULAR STANDARD  —  single-responsibility skills + composition
-// -----------------------------------------------------------------------------
-// The library is layered so it stays SMALL, accurate, and cheap to inject. Two
-// kinds of skills, and a one-field composition mechanism, keep it that way:
-//
-//   ATOMIC skills (single responsibility) — the building blocks. Each owns ONE
-//   joint group or ONE motion primitive and nothing else:
-//     * Chain atomics (one joint GROUP): move-arm, move-leg,
-//       move-hand-and-fingers, move-head-and-neck, move-torso.
-//     * Locomotion / posture atomics: walk, turn-and-face, sit-and-stand,
-//       balance-and-posture (always-on modifier).
-//     * Micro-atomics (one DOF / primitive, used by many composites): bend-knees,
-//       bend-elbow, rotate-wrist, shift-weight, plant-foot. Each micro-atomic is a
-//       focused slice of a chain atomic and DEFERS to it for full detail.
-//   Atomics declare NO `subskills` (they are leaves).
-//
-//   COMPOSITE skills (higher-level actions) — a dance/sport/exercise/whole-body
-//   gesture/furniture/edge-case behaviour. A composite EXPLAINS itself in terms of
-//   its atomic parts and DECLARES them via the `subskills:` frontmatter list (and
-//   optionally a "Composes: ..." note in the body). It still ends with a final,
-//   copy-pasteable example Action.
-//
-// Composition keeps the always-on CATALOG (names+descriptions of EVERY skill)
-// cheap while making the INJECTED set richer: when a composite is selected for a
-// command, `expandSubskills()` also resolves its referenced atomics' bodies
-// (deduped, ONE level deep, hard-bounded by brainPrompt.js) so the brain sees both
-// the high-level recipe AND the primitives it is made of. We deliberately do NOT
-// explode into thousands of flat skills — that would bloat the catalog and dilute
-// selection. A few dozen good composites over a handful of crisp atomics is the goal.
-// -----------------------------------------------------------------------------
 
-import { readdirSync, readFileSync, existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
-
-// .cursor/skills lives at the repo root; this file lives in server/.
-const SKILLS_DIR = fileURLToPath(new URL('../.cursor/skills/', import.meta.url));
-
-// The valid `category` values (kept here as the single source of truth so authors
-// and tooling agree). Unknown categories are tolerated (kept as-is) — never throw.
+// The valid `category` values (single source of truth so authors + tooling
+// agree). Unknown categories are tolerated (kept as-is) — never throw.
 export const SKILL_CATEGORIES = [
   'locomotion', 'furniture', 'gesture', 'upper-body', 'lower-body', 'head',
   'torso', 'action', 'sport', 'dance', 'exercise', 'emotive', 'posture',
@@ -113,26 +33,39 @@ export const SKILL_CATEGORIES = [
 export const ALWAYS_ON_SKILL = 'balance-and-posture';
 
 // Default number of full skill bodies to surface for a command. The prompt layer
-// (brainPrompt.js) additionally enforces a total injected-body character budget.
+// (prompt.js) additionally enforces a total injected-body character budget.
 const DEFAULT_MAX_SELECT = 5;
 
 // A skill must score at least this much (besides the always-on modifier) to be
 // considered relevant. Keeps unrelated skills out of the injected bodies.
 const MIN_SCORE = 2;
 
-// Skills change rarely and reading them is the slow part of building a prompt, so
-// cache after the first successful load. Set BRAIN_SKILLS_NOCACHE=1 to disable
-// (the verify script does this so it reflects skills written while it runs).
-let cache = null;
+// Per-skill search index cache. Keyed by the skill OBJECT (WeakMap) so it never
+// mutates the skill (important: skills may be JSON-parsed and re-serialized) and
+// is GC'd with it. Built lazily on first scoring.
+const INDEX_CACHE = new WeakMap();
 
-// Precomputed per-skill search index, stored under a Symbol so it never shows up
-// in JSON.stringify of a skill object (and so it travels with the cached object).
-const INDEX = Symbol('skillIndex');
+// -----------------------------------------------------------------------------
+// In-memory catalog registry — the host populates this once at boot. think() and
+// the prompt builder read it by default (callers may also pass skills explicitly).
+// -----------------------------------------------------------------------------
+let _catalog = [];
+
+/** Install the in-memory skill catalog (array of parsed skill objects). */
+export function setSkillCatalog(skills) {
+  _catalog = Array.isArray(skills) ? skills.filter(Boolean) : [];
+  return _catalog;
+}
+
+/** The currently-installed skill catalog (possibly empty; never null). */
+export function getSkillCatalog() {
+  return _catalog;
+}
 
 // -----------------------------------------------------------------------------
 // Curated synonyms for the built-in primitives. New skills do NOT need an entry
-// here — their `description` (and optional `triggers:` frontmatter) carry their
-// trigger words — but for the core primitives these synonyms sharpen selection.
+// here — their `description` (and optional `triggers`) carry their trigger words —
+// but for the core primitives these synonyms sharpen selection.
 // -----------------------------------------------------------------------------
 const BASE_TRIGGERS = {
   'move-arm': ['arm', 'elbow', 'shoulder', 'forearm', 'bicep', 'shrug', 'reach', 'wave', 'clap', 'hug', 'punch', 'throw', 'raise', 'lift', 'lower', 'point', 'aim', 'overhead', 'stretch', 'flex', 't-pose', 'cross arms'],
@@ -146,9 +79,9 @@ const BASE_TRIGGERS = {
   'balance-and-posture': ['balance', 'posture', 'steady', 'stable', 'relax', 'rest', 'reset', 'stance', 'still', 'neutral'],
 };
 
-// Generic words that carry no skill-discriminating signal. Note: "move" is here
-// because EVERY primitive's name starts with it; locomotion verbs like "go" are
-// matched via curated triggers instead, so they can be dropped as bare tokens.
+// Generic words that carry no skill-discriminating signal. "move" is here because
+// EVERY primitive's name starts with it; locomotion verbs like "go" are matched
+// via curated triggers instead, so they can be dropped as bare tokens.
 const STOPWORDS = new Set([
   'a', 'an', 'the', 'to', 'and', 'or', 'of', 'with', 'for', 'on', 'in', 'at', 'by', 'as',
   'it', 'its', 'this', 'that', 'your', 'my', 'our', 'his', 'her', 'their', 'me', 'i',
@@ -161,7 +94,8 @@ const STOPWORDS = new Set([
 ]);
 
 // -----------------------------------------------------------------------------
-// Frontmatter / file parsing
+// Frontmatter / file parsing (PURE — runs in node + browser). Used by the node FS
+// loader and the prebuild script to turn a SKILL.md into a skill object.
 // -----------------------------------------------------------------------------
 /**
  * Tiny YAML-ish parser for the small frontmatter we control. Supports
@@ -170,7 +104,7 @@ const STOPWORDS = new Set([
  * @param {string} block
  * @returns {Record<string,string>}
  */
-function parseFrontmatter(block) {
+export function parseFrontmatter(block) {
   const out = {};
   if (!block) return out;
   const lines = block.split('\n');
@@ -218,7 +152,7 @@ function parseFrontmatter(block) {
  *            disableModelInvocation:boolean, triggers:string[],
  *            subskills:string[], body:string}|null}
  */
-function parseSkill(raw, dirName) {
+export function parseSkill(raw, dirName) {
   if (typeof raw !== 'string' || !raw.trim()) return null;
 
   const text = raw.replace(/\r\n/g, '\n');
@@ -261,46 +195,6 @@ function parseSkill(raw, dirName) {
 }
 
 // -----------------------------------------------------------------------------
-// loadSkills
-// -----------------------------------------------------------------------------
-/**
- * Read & parse every `.cursor/skills/<name>/SKILL.md`. Cached after first success.
- * Robust: a missing directory or a malformed file is skipped, never thrown.
- * @returns {Array<{name:string, description:string, category:string,
- *            disableModelInvocation:boolean, triggers:string[],
- *            subskills:string[], body:string}>}
- */
-export function loadSkills() {
-  if (cache && !process.env.BRAIN_SKILLS_NOCACHE) return cache;
-
-  const skills = [];
-  try {
-    if (!existsSync(SKILLS_DIR)) return [];
-    const entries = readdirSync(SKILLS_DIR, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const file = join(SKILLS_DIR, entry.name, 'SKILL.md');
-      try {
-        if (!existsSync(file)) continue;
-        const parsed = parseSkill(readFileSync(file, 'utf8'), entry.name);
-        if (parsed) {
-          parsed[INDEX] = buildIndex(parsed);
-          skills.push(parsed);
-        }
-      } catch {
-        // Skip an unreadable/malformed skill rather than failing the whole load.
-      }
-    }
-  } catch {
-    return [];
-  }
-
-  skills.sort((a, b) => a.name.localeCompare(b.name));
-  cache = skills;
-  return skills;
-}
-
-// -----------------------------------------------------------------------------
 // Tokenization + scoring (for selectSkills)
 // -----------------------------------------------------------------------------
 function escapeRegExp(s) {
@@ -328,7 +222,7 @@ function toTokenSet(str) {
   return set;
 }
 
-/** Precompute the searchable index for one skill. */
+/** Precompute the searchable index for one skill (cached in INDEX_CACHE). */
 function buildIndex(skill) {
   const triggers = [];
   const seen = new Set();
@@ -343,13 +237,23 @@ function buildIndex(skill) {
   for (const t of skill.triggers || []) add(t);
 
   return {
-    nameSet: toTokenSet(skill.name.replace(/[-_]+/g, ' ')),
+    nameSet: toTokenSet(String(skill.name).replace(/[-_]+/g, ' ')),
     fullName: String(skill.name).toLowerCase(),
     namePhrase: String(skill.name).replace(/[-_]+/g, ' ').toLowerCase().trim(),
     category: skill.category ? stem(skill.category) : '',
     descSet: toTokenSet(skill.description),
     triggers,
   };
+}
+
+/** Get (or lazily build + cache) the search index for a skill object. */
+function getIndex(skill) {
+  let idx = INDEX_CACHE.get(skill);
+  if (!idx) {
+    idx = buildIndex(skill);
+    INDEX_CACHE.set(skill, idx);
+  }
+  return idx;
 }
 
 /** True if `word` appears as a whole word in `haystack` (already lowercased). */
@@ -382,6 +286,9 @@ function scoreSkill(cmd, cmdSet, idx) {
 
   // Explicit / curated trigger words.
   for (const p of idx.triggers) {
+    // Defensive only: buildIndex()'s add() already filters falsy triggers, so this
+    // guard is unreachable via any public input (kept for safety on future edits).
+    /* v8 ignore next */
     if (!p) continue;
     if (p.includes(' ')) {
       if (cmd.includes(p)) score += 2; // multi-word phrase, e.g. "go to"
@@ -422,7 +329,7 @@ function scoreSkill(cmd, cmdSet, idx) {
 // selectSkills
 // -----------------------------------------------------------------------------
 /**
- * Rank the whole library against a command and return the most relevant skills.
+ * Rank a skill library against a command and return the most relevant skills.
  * Scales to any library size: scoring is O(#skills) over tiny token sets, and the
  * result is bounded by `max` (so the prompt's injected bodies stay bounded too).
  *
@@ -430,20 +337,18 @@ function scoreSkill(cmd, cmdSet, idx) {
  * else scores above threshold, ONLY that modifier is returned (we deliberately do
  * NOT fall back to "all skills" — the catalog already tells the model they exist).
  *
+ * @param {Array<object>} skills  the in-memory library (e.g. getSkillCatalog())
  * @param {string} text  the user's command
- * @param {{max?:number}} [opts]  max number of scored skills (default 5); the
- *   always-on modifier may be added on top.
- * @returns {Array<object>} selected skill objects (a subset of loadSkills()),
- *   highest-scoring first.
+ * @param {{max?:number}} [opts]
+ * @returns {Array<object>} selected skill objects (a subset of `skills`)
  */
-export function selectSkills(text, opts = {}) {
+export function selectSkills(skills, text, opts = {}) {
+  const list = Array.isArray(skills) ? skills : [];
   const max =
     Number.isFinite(opts.max) && opts.max > 0 ? Math.floor(opts.max) : DEFAULT_MAX_SELECT;
+  if (!list.length) return [];
 
-  const skills = loadSkills();
-  if (!skills.length) return [];
-
-  const balance = skills.find((s) => s.name === ALWAYS_ON_SKILL) || null;
+  const balance = list.find((s) => s && s.name === ALWAYS_ON_SKILL) || null;
   const cmd = String(text || '').toLowerCase().trim();
 
   // No command -> just the always-on modifier (catalog still lists everything).
@@ -451,9 +356,9 @@ export function selectSkills(text, opts = {}) {
 
   const cmdSet = toTokenSet(cmd);
   const scored = [];
-  for (const s of skills) {
-    if (s === balance) continue; // added unconditionally below
-    const idx = s[INDEX] || buildIndex(s);
+  for (const s of list) {
+    if (!s || s === balance) continue; // balance added unconditionally below
+    const idx = getIndex(s);
     const score = scoreSkill(cmd, cmdSet, idx);
     if (score >= MIN_SCORE) scored.push({ s, score });
   }
@@ -470,30 +375,20 @@ export function selectSkills(text, opts = {}) {
 // expandSubskills  —  composition / referenced-subskill resolution
 // -----------------------------------------------------------------------------
 /**
- * Resolve the ATOMIC subskills referenced (via the `subskills:` frontmatter) by a
- * set of already-selected skills. Returns the referenced skill objects that are
- * NOT already in `selected`, de-duplicated and in declaration order.
+ * Resolve the ATOMIC subskills referenced (via the `subskills` field) by a set of
+ * already-selected skills. Returns the referenced skill objects NOT already in
+ * `selected`, de-duplicated and in declaration order. ONE level deep. Never throws.
  *
- * This is the COMPOSITION mechanism: a COMPOSITE skill (e.g. `moonwalk`) lists the
- * primitives it is built from (e.g. `move-leg`, `balance-and-posture`), and when
- * that composite is injected for a command we ALSO surface those primitives so the
- * brain sees the building blocks — without paying for them in the always-on
- * catalog. brainPrompt.js treats these as lower-priority "bonus" bodies and keeps
- * the whole injected set hard-bounded (count + character budget).
- *
- * Resolution is ONE level deep: atomics are leaves (they declare no subskills),
- * which keeps the result small and bounded. Unknown names are skipped (never throws).
- *
+ * @param {Array<object>} skills    the full in-memory library (for lookup)
  * @param {Array<object>} selected  skill objects (e.g. from selectSkills)
- * @param {{exclude?:Set<string>}} [opts]  extra names to treat as already-included
- * @returns {Array<object>} de-duplicated subskill objects (a subset of loadSkills())
+ * @param {{exclude?:Set<string>}} [opts]
+ * @returns {Array<object>} de-duplicated subskill objects (a subset of `skills`)
  */
-export function expandSubskills(selected, opts = {}) {
+export function expandSubskills(skills, selected, opts = {}) {
+  const all = Array.isArray(skills) ? skills : [];
   const list = Array.isArray(selected) ? selected : [];
-  if (!list.length) return [];
+  if (!list.length || !all.length) return [];
 
-  const all = loadSkills();
-  if (!all.length) return [];
   const byName = new Map(all.map((s) => [s.name, s]));
 
   // Treat the already-selected skills (and any explicit excludes) as "seen" so we
@@ -519,16 +414,12 @@ export function expandSubskills(selected, opts = {}) {
 // buildCatalog  —  the ALWAYS-ON skill vocabulary, HARD-bounded (scales to 900+)
 // -----------------------------------------------------------------------------
 // Every prompt lists the WHOLE motion vocabulary so the brain knows what it can
-// compose — but that list must stay CHEAP as the library grows into the many
-// hundreds. So the catalog is hard-capped at CATALOG_BUDGET characters and
-// DEGRADES GRACEFULLY as the library grows:
-//   T1  "name [category]: short description"      (small library — richest)
-//   T2  "name [category]"                          (medium — drop descriptions)
-//   T3  grouped by category, ALL names + counts    (large — drop per-skill lines)
+// compose — but that list must stay CHEAP as the library grows. So the catalog is
+// hard-capped at CATALOG_BUDGET characters and DEGRADES GRACEFULLY:
+//   T1  "name [category]: short description"   (small library — richest)
+//   T2  "name [category]"                       (medium — drop descriptions)
+//   T3  grouped by category, ALL names + counts (large — drop per-skill lines)
 //   T4  grouped by category, names per category CAPPED with "…+N more"  (900+)
-// At T4 the budget is SHARED ACROSS CATEGORIES so EVERY category survives (we
-// never truncate whole categories off the end); a final line-boundary cut is the
-// absolute backstop. This keeps a full buildPrompt bounded no matter the size.
 export const CATALOG_BUDGET = 6000;
 
 /** First sentence of a description, hard-capped, so catalog lines stay short. */
@@ -543,7 +434,7 @@ function shortDescription(desc, max) {
 
 /**
  * Render the bounded catalog of EVERY skill. Never throws; returns '' for empty.
- * @param {Array<object>} all     skill objects (e.g. from loadSkills())
+ * @param {Array<object>} all     skill objects (e.g. getSkillCatalog())
  * @param {number} [budget]       max characters (defaults to CATALOG_BUDGET)
  * @returns {string}
  */
@@ -577,8 +468,7 @@ export function buildCatalog(all, budget = CATALOG_BUDGET) {
   const groupedAll = cats.map(([c, names]) => `- ${c} (${names.length}): ${names.join(', ')}`).join('\n');
   if (groupedAll.length <= cap) return groupedAll;
 
-  // T4: grouped + per-category cap so EVERY category survives the budget. Each
-  // category gets a fair share of the budget and fills names until it's used.
+  // T4: grouped + per-category cap so EVERY category survives the budget.
   const share = Math.max(48, Math.floor(cap / Math.max(1, cats.length)));
   const lines = cats.map(([c, names]) => {
     const head = `- ${c} (${names.length}): `;

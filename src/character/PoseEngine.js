@@ -328,6 +328,9 @@ function approach(cur, target, step) {
 
 /** Walkable bounds = bounding box of the known location coords + a margin. */
 function computeBounds(locations) {
+  // `|| {}` is defensive only: the sole caller passes this.locations, which the
+  // constructor already coerced to an object.
+  /* v8 ignore next */
   const keys = Object.keys(locations || {});
   let minX = Infinity;
   let maxX = -Infinity;
@@ -529,6 +532,9 @@ export class PoseEngine {
       const action = normalizeAction(rawAction);
       if (typeof action.say === 'string') this._lastSay = action.say;
 
+      // `|| DEFAULT` is defensive only: normalizeAction always returns a
+      // durationMs clamped to at least MIN_DURATION_MS.
+      /* v8 ignore next */
       const duration = action.durationMs || DEFAULT_DURATION_MS;
 
       // Posture at the START of this command. Used to keep the per-frame collision
@@ -634,13 +640,19 @@ export class PoseEngine {
         const target = { ...this.root, ...action.root };
         // Pitch/roll only leave 0 when lying. An explicit root that doesn't ask for
         // a tilt returns the body upright — so "get up" un-lies the body.
+        // NOTE: normalizeAction strips pitchDeg/rollDeg from root, so both guards
+        // are always taken today; the false arms exist for future raw-tilt support.
+        /* v8 ignore next */
         if (typeof action.root.pitchDeg !== 'number') target.pitchDeg = 0;
+        /* v8 ignore next */
         if (typeof action.root.rollDeg !== 'number') target.rollDeg = 0;
         this._targetRoot = target;
         this._rootDuration = duration;
         this._rootElapsed = 0;
         // An ad-hoc root move that ends upright clears the named-posture memory;
-        // one that keeps a tilt (manual lie) leaves it as-is.
+        // one that keeps a tilt (manual lie) leaves it as-is. (With pitch/roll
+        // normalized away above, the condition currently always holds.)
+        /* v8 ignore next 6 */
         if (
           Math.abs(target.pitchDeg || 0) <= POSTURE_LIE_DEG &&
           Math.abs(target.rollDeg || 0) <= POSTURE_ROLL_DEG
@@ -1461,6 +1473,14 @@ export class PoseEngine {
       this._startRoot = { ...this.root };
       this._targetRoot = { ...this.root, faceDeg: tf, pitchDeg: 0, rollDeg: 0 };
       this._rootDuration = ARRIVE_TURN_MS;
+      this._rootElapsed = 0;
+    } else {
+      // No arrival and no facing requested: pin the (finished) root tween at the
+      // spot we stopped. Without this, the hold-at-target refresh would re-assert
+      // the PREVIOUS tween's stale target and snap the body back to it.
+      this._startRoot = { ...this.root };
+      this._targetRoot = { ...this.root };
+      this._rootDuration = 0;
       this._rootElapsed = 0;
     }
   }
